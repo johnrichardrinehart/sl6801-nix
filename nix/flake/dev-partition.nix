@@ -78,6 +78,13 @@
           testSrc = ../../tests/reloc-plugins/test_reloc.c;
           builtFirmware = self'.packages.rockbox-yp3-bt-obex;
         };
+
+        luks2-tests = import ../checks/luks2-tests.nix {
+          inherit pkgs;
+          rockboxSrc = inputs.rockbox-yp3;
+          luks2Patch = ../../patches/luks2/0001-yp3-luks2-fde.patch;
+          testSrc = ../../tests/luks2/test_luks2.c;
+        };
       };
 
       devShells.default = pkgs.mkShell {

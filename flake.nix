@@ -58,6 +58,7 @@
             ./patches/volume/0001-yp3-enable-perceptual-volume-25-steps.patch
             ./patches/theme/0001-cabbiev2-numeric-battery.patch
             ./patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch
+            ./patches/luks2/0001-yp3-luks2-fde.patch
           ];
           mkVariant =
             args:
