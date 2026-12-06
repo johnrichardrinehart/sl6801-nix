@@ -74,10 +74,10 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..7f0db686
+index 00000000..323f58d7
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1584 @@
+@@ -0,0 +1,1588 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -1633,6 +1633,10 @@ index 00000000..7f0db686
 +        if (urc == LUKS2_OK) {
 +            install_luks_key(&res);
 +            luks2_memzero(&res, sizeof(res));
++            lcd_clear_display();
++            draw_header_bar(false, "UNLOCKED");
++            lcd_puts(0, 4, "Mounting Rockbox...");
++            lcd_update();
 +            luks_display_keep_awake(false);
 +            return YP3_LUKS_BOOT_OK;
 +        }
@@ -1707,10 +1711,10 @@ index 00000000..887ed176
 +#endif /* YP3_LUKS2_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.c b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 new file mode 100644
-index 00000000..d071b9a4
+index 00000000..52255d36
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1000 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable cryptographic primitives for SL6801 (YP3) LUKS2 full-disk encryption.
@@ -1776,11 +1780,23 @@ index 00000000..d071b9a4
 +    return (x >> n) | (x << (64u - n));
 +}
 +
-+void luks2_memzero(void *ptr, size_t len)
++LUKS2_ICODE void luks2_memzero(void *ptr, size_t len)
 +{
 +    volatile uint8_t *p = (volatile uint8_t *)ptr;
-+    while (len--)
++    while (len > 0u && ((uintptr_t)p & 3u) != 0u) {
 +        *p++ = 0;
++        len--;
++    }
++    volatile uint32_t *w = (volatile uint32_t *)p;
++    while (len >= 4u) {
++        *w++ = 0;
++        len -= 4u;
++    }
++    p = (volatile uint8_t *)w;
++    while (len > 0u) {
++        *p++ = 0;
++        len--;
++    }
 +}
 +
 +bool luks2_ct_eq(const void *a, const void *b, size_t len)
