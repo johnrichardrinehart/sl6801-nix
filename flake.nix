@@ -53,6 +53,7 @@
       perSystem =
         { pkgs, ... }:
         let
+          basePatches = [ ./patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch ];
           mkVariant =
             args:
             import ./nix/lib/mk-rockbox-yp3-variant.nix (
@@ -62,6 +63,9 @@
                 rockslopSrc = inputs.rockslop;
               }
               // args
+              // {
+                patches = basePatches ++ (args.patches or [ ]);
+              }
             );
         in
         {

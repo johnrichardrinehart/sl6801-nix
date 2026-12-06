@@ -1,0 +1,83 @@
+diff -ruN a/firmware/target/arm/sl6801/yp3/lcd-yp3.c b/firmware/target/arm/sl6801/yp3/lcd-yp3.c
+--- a/firmware/target/arm/sl6801/yp3/lcd-yp3.c	2026-12-06 06:43:15.268030553 -0500
++++ b/firmware/target/arm/sl6801/yp3/lcd-yp3.c	2026-12-06 06:43:23.262469929 -0500
+@@ -610,27 +610,14 @@
+ static bool lcd_inverted;       /* lcd_set_invert_display, kept for wakes */
+ 
+ #ifdef HAVE_LCD_ENABLE
+-/* Off (lcd_sleep, a while after the backlight went off): display off and
+- * asleep; on (backlight on): awake with the current frame, then the
+- * backlight (the caller) comes on.
+- *
+- * Sleep and wake send `fe ef 10` / `fe ef 11`, then `fe ff`, as the init
+- * table does before its own sleep-out: without the `fe ff`,
+- * pixel pushes that raced the sleep
+- * (lcd_on was checked outside the lock) could land in configuration
+- * registers and leave the panel white until a reset. The panel needs
+- * 120 ms between sleep-in and sleep-out, and 120 ms after sleep-out. */
++/* Off (lcd_sleep, after backlight off): turn off display and enter sleep
++ * with the stock GC9106 `fe ef 10` sequence while keeping CLK_GATE_ID_LCD on.
++ * On (backlight on): run a hardware panel_restart() so GC9106 revisions that
++ * corrupt lower rows after sleep-out return to their clean cold-boot state,
++ * then push the current framebuffer before the backlight turns on. */
+ static bool lcd_on = true;
+ static long lcd_slept_tick;
+ 
+-/* One command after `fe ef` (inter register enable 1/2), then `fe ff`. */
+-static int panel_page_command(uint8_t command)
+-{
+-    return push_command(GC_INTER_REG_EN1) || push_command(GC_INTER_REG_EN2) ||
+-           push_command(command) ||
+-           push_command(GC_INTER_REG_EN1) || push_command(GC_CMD_FF);
+-}
+-
+ void lcd_enable(bool on)
+ {
+     if (on == lcd_on || lcd_state != LCD_READY)
+@@ -638,24 +625,17 @@
+     mutex_lock(&lcd_mtx);
+     int err;
+     if (on) {
++        struct cold_ctx c = {0};
+         long since = current_tick - lcd_slept_tick;
+         if (since < PANEL_SLEEP_SETTLE)
+             sleep(PANEL_SLEEP_SETTLE - since + 1);
+-        err = !sl6801_clock_gate_enable(CLK_GATE_ID_LCD);
+-        if (!err) {
+-            /* The gate loses the controller's setup (white panel without) */
+-            controller_config();
+-            err = dma_setup();
+-        }
+-        err = err || panel_page_command(DCS_SLEEP_OUT) ||
+-              push_command(lcd_inverted ? DCS_INVERT_OFF : DCS_INVERT_ON);
++        err = panel_restart(&c);
++        if (!err && lcd_inverted)
++            err = push_command(DCS_INVERT_OFF);
+         if (!err) {
+-            sleep(PANEL_SLEEP_SETTLE + 1);
+             err = push_rows((const fb_data *)lcd_framebuffer_default.fb_ptr,
+-                            0, LCD_HEIGHT) ||
+-                  push_command(DCS_DISPLAY_ON);
+-            /* display-on shows white until the panel has refreshed a few
+-             * times: keep the backlight off for ~3 frames */
++                            0, LCD_HEIGHT);
++            /* Keep the backlight off while the panel refreshes a few frames. */
+             if (!err)
+                 sleep(PANEL_ON_SETTLE + 1);
+         }
+@@ -663,12 +643,10 @@
+     } else {
+         lcd_on = false;         /* no pushes from here (checked in the lock) */
+         err = push_command(DCS_DISPLAY_OFF) ||
+-              panel_page_command(DCS_SLEEP_IN);
++              push_command(GC_INTER_REG_EN1) ||
++              push_command(GC_INTER_REG_EN2) ||
++              push_command(DCS_SLEEP_IN);
+         lcd_slept_tick = current_tick;
+-        /* Nothing reaches the controller until the wake above re-enables
+-         * its clock and re-applies its setup (lost across the gate). */
+-        if (!err)
+-            sl6801_clock_gate_disable(CLK_GATE_ID_LCD);
+     }
+     if (err)
+         lcd_state = LCD_FAILED;
