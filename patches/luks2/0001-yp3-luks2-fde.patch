@@ -74,10 +74,10 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..b641e849
+index 00000000..a23f1b52
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1470 @@
+@@ -0,0 +1,1475 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -414,7 +414,8 @@ index 00000000..b641e849
 +    if (!p || total == 0u)
 +        return;
 +    uint32_t pct = (done * 100u) / total;
-+    if (pct == p->last_pct && done < total)
++    /* Redraw at 0%, 100%, or every 5% step so SPI LCD DMA doesn't dominate */
++    if (done > 0u && done < total && p->last_pct <= 100u && pct < p->last_pct + 5u)
 +        return;
 +    p->last_pct = pct;
 +
@@ -1289,7 +1290,7 @@ index 00000000..b641e849
 +    }
 +}
 +
-+static void run_bootstrap_flow(void)
++static __attribute__((noinline)) void run_bootstrap_flow(void)
 +{
 +    struct entropy_pool ep;
 +    entropy_init(&ep);
@@ -1452,21 +1453,8 @@ index 00000000..b641e849
 +    luks2_memzero(pass_target, sizeof(pass_target));
 +}
 +
-+/* ------------------------------------------------------------------ */
-+/* Main boot hook (called between storage_init and disk_mount_all)     */
-+
-+enum yp3_luks_boot_rc yp3_luks_boot(void)
++static __attribute__((noinline)) enum yp3_luks_boot_rc run_unlock_flow(void)
 +{
-+    uint8_t sec0[512];
-+    if (yp3_sd_raw_read(0u, 1u, sec0) != 0)
-+        return YP3_LUKS_BOOT_OK;
-+
-+    if (!luks2_is_magic_sector(sec0)) {
-+        if (luks2_detect_empty_fat32(raw_sd_io, NULL, yp3_sd_total_sectors()))
-+            run_bootstrap_flow();
-+        return YP3_LUKS_BOOT_OK;
-+    }
-+
 +    luks_locked = true;
 +    struct luks2_header_info info;
 +    int prc = luks2_probe_header(raw_sd_io, NULL, pluginbuf, &info);
@@ -1547,6 +1535,23 @@ index 00000000..b641e849
 +        else
 +            snprintf(status_msg, sizeof(status_msg), "Wrong passphrase!");
 +    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Main boot hook (called between storage_init and disk_mount_all)     */
++
++enum yp3_luks_boot_rc yp3_luks_boot(void)
++{
++    if (yp3_sd_raw_read(0u, 1u, pluginbuf) != 0)
++        return YP3_LUKS_BOOT_OK;
++
++    if (!luks2_is_magic_sector(pluginbuf)) {
++        if (luks2_detect_empty_fat32(raw_sd_io, NULL, yp3_sd_total_sectors()))
++            run_bootstrap_flow();
++        return YP3_LUKS_BOOT_OK;
++    }
++
++    return run_unlock_flow();
 +}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.h b/firmware/target/arm/sl6801/yp3/luks2-yp3.h
 new file mode 100644
@@ -2722,10 +2727,10 @@ index 00000000..298c3cfa
 +#endif /* YP3_LUKS2_CRYPTO_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.c b/firmware/target/arm/sl6801/yp3/luks2_format.c
 new file mode 100644
-index 00000000..d42e7068
+index 00000000..657ca1b0
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.c
-@@ -0,0 +1,1732 @@
+@@ -0,0 +1,1758 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -3744,27 +3749,163 @@ index 00000000..d42e7068
 +/* ------------------------------------------------------------------ */
 +/* On-device LUKS2 formatter (cryptsetup 2.x compatible)               */
 +
-+static void build_luks2_binary_hdr(uint8_t *hdr_16k, bool secondary,
-+                                   uint64_t seqid, const uint8_t salt[64],
-+                                   const char uuid[40],
-+                                   const char *json, size_t json_len)
++#if defined(__GNUC__)
++#define LUKS2_NOINLINE __attribute__((noinline))
++#else
++#define LUKS2_NOINLINE
++#endif
++
++static LUKS2_NOINLINE int format_write_keyslot(luks2_io_fn io, void *io_ctx,
++                                               const uint8_t slot_key[LUKS2_XTS_KEY_SIZE],
++                                               const uint8_t master_key[LUKS2_XTS_KEY_SIZE],
++                                               struct luks2_prng *rng)
 +{
-+    memset(hdr_16k, 0, LUKS2_HDR_SIZE);
-+    memcpy(hdr_16k, secondary ? LUKS2_MAGIC_2 : LUKS2_MAGIC_1, 6u);
-+    put_be16(hdr_16k + 6u, 2u);
-+    put_be64(hdr_16k + 8u, LUKS2_HDR_SIZE);
-+    put_be64(hdr_16k + 16u, seqid);
-+    /* label[24..72] = empty */
-+    memcpy(hdr_16k + 72u, "sha256", 6u);
-+    memcpy(hdr_16k + 104u, salt, 64u);
-+    memcpy(hdr_16k + 168u, uuid, 36u);
-+    /* subsystem[208..256] = empty */
-+    put_be64(hdr_16k + 256u, secondary ? LUKS2_HDR_SIZE : 0u);
-+    memcpy(hdr_16k + LUKS2_BIN_HDR_SIZE, json, json_len);
++    struct luks2_xts_ctx xts;
++    luks2_xts_set_key(&xts, slot_key);
++
++    uint8_t d[LUKS2_XTS_KEY_SIZE];
++    uint8_t sec[LUKS2_SECTOR_SIZE];
++    memset(d, 0, sizeof(d));
++
++    uint64_t ks_lba = LUKS2_KEYSLOTS_OFFSET / 512u;
++    uint32_t ks_sectors = LUKS2_KEYSLOT0_SIZE / 512u; /* 256 sectors */
++    uint32_t stripe_idx = 0u;
++    int rc = LUKS2_OK;
++
++    for (uint32_t s = 0u; s < ks_sectors; s++) {
++        memset(sec, 0, sizeof(sec));
++        for (unsigned off = 0u; off + LUKS2_XTS_KEY_SIZE <= 512u &&
++             stripe_idx < LUKS2_DEFAULT_STRIPES;
++             off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
++            uint8_t *slot_buf = sec + off;
++            if (stripe_idx + 1u < LUKS2_DEFAULT_STRIPES) {
++                prng_bytes(rng, slot_buf, LUKS2_XTS_KEY_SIZE);
++                for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
++                    d[b] ^= slot_buf[b];
++                luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
++            } else {
++                for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
++                    slot_buf[b] = (uint8_t)(d[b] ^ master_key[b]);
++            }
++        }
++        luks2_xts_crypt_sector(&xts, (uint64_t)s, sec, sec, true);
++        if (io(io_ctx, ks_lba + s, 1u, sec, true) != 0) {
++            rc = LUKS2_ERR_IO;
++            break;
++        }
++    }
++
++    luks2_memzero(&xts, sizeof(xts));
++    luks2_memzero(d, sizeof(d));
++    luks2_memzero(sec, sizeof(sec));
++    return rc;
++}
++
++static LUKS2_NOINLINE int format_write_headers(luks2_io_fn io, void *io_ctx,
++                                               uint8_t *scratch_16k,
++                                               const uint8_t master_key[LUKS2_XTS_KEY_SIZE],
++                                               const uint8_t kdf_salt[32],
++                                               const uint8_t dig_salt[32],
++                                               const uint8_t hdr0_salt[64],
++                                               const uint8_t hdr1_salt[64],
++                                               const char uuid_str[40],
++                                               uint32_t argon2_mem_kib,
++                                               uint32_t argon2_time,
++                                               const struct luks2_knock_config *knock)
++{
++    uint8_t digest[32];
++    luks2_pbkdf2_sha256(master_key, LUKS2_XTS_KEY_SIZE,
++                        dig_salt, 32u,
++                        LUKS2_DEFAULT_DIGEST_IT, digest, sizeof(digest));
++
++    char b64_kdf_salt[48], b64_dig_salt[48], b64_digest[48];
++    luks2_b64_encode(kdf_salt, 32u, b64_kdf_salt, sizeof(b64_kdf_salt));
++    luks2_b64_encode(dig_salt, 32u, b64_dig_salt, sizeof(b64_dig_salt));
++    luks2_b64_encode(digest, sizeof(digest), b64_digest, sizeof(b64_digest));
++    luks2_memzero(digest, sizeof(digest));
++
++    memset(scratch_16k, 0, LUKS2_HDR_SIZE);
++    char tokens_json[256];
++    if (knock && knock->present && knock->decoy != LUKS2_DECOY_NONE &&
++        knock->len >= LUKS2_KNOCK_MIN_LEN && knock->len <= LUKS2_KNOCK_MAX_LEN) {
++        char b64_ksalt[28], b64_khash[48];
++        luks2_b64_encode(knock->salt, sizeof(knock->salt), b64_ksalt, sizeof(b64_ksalt));
++        luks2_b64_encode(knock->hash, sizeof(knock->hash), b64_khash, sizeof(b64_khash));
++        snprintf(tokens_json, sizeof(tokens_json),
++                 "{\"0\":{\"type\":\"yp3-knock\",\"keyslots\":[],"
++                 "\"decoy\":\"%s\",\"len\":%u,\"salt\":\"%s\",\"hash\":\"%s\"}}",
++                 decoy_mode_to_str(knock->decoy),
++                 (unsigned)knock->len,
++                 b64_ksalt, b64_khash);
++    } else {
++        snprintf(tokens_json, sizeof(tokens_json), "{}");
++    }
++
++    /* Format LUKS2 JSON directly into scratch_16k[4096..16384) */
++    char *json_dst = (char *)(scratch_16k + LUKS2_BIN_HDR_SIZE);
++    int jlen = snprintf(json_dst, LUKS2_JSON_SIZE,
++        "{\"keyslots\":{\"0\":{\"type\":\"luks2\",\"key_size\":32,"
++        "\"af\":{\"type\":\"luks1\",\"stripes\":%u,\"hash\":\"sha256\"},"
++        "\"area\":{\"type\":\"raw\",\"offset\":\"%u\",\"size\":\"%u\","
++        "\"encryption\":\"aes-xts-plain64\",\"key_size\":32},"
++        "\"kdf\":{\"type\":\"argon2id\",\"time\":%u,\"memory\":%u,"
++        "\"cpus\":1,\"salt\":\"%s\"}}},"
++        "\"tokens\":%s,"
++        "\"segments\":{\"0\":{\"type\":\"crypt\",\"offset\":\"%u\","
++        "\"size\":\"dynamic\",\"iv_tweak\":\"0\","
++        "\"encryption\":\"aes-xts-plain64\",\"sector_size\":512}},"
++        "\"digests\":{\"0\":{\"type\":\"pbkdf2\",\"keyslots\":[\"0\"],"
++        "\"segments\":[\"0\"],\"hash\":\"sha256\",\"iterations\":%u,"
++        "\"salt\":\"%s\",\"digest\":\"%s\"}},"
++        "\"config\":{\"json_size\":\"%u\",\"keyslots_size\":\"%u\"}}",
++        (unsigned)LUKS2_DEFAULT_STRIPES,
++        (unsigned)LUKS2_KEYSLOTS_OFFSET,
++        (unsigned)LUKS2_KEYSLOT0_SIZE,
++        (unsigned)argon2_time,
++        (unsigned)argon2_mem_kib,
++        b64_kdf_salt,
++        tokens_json,
++        (unsigned)LUKS2_DATA_OFFSET_BYTES,
++        (unsigned)LUKS2_DEFAULT_DIGEST_IT,
++        b64_dig_salt,
++        b64_digest,
++        (unsigned)LUKS2_JSON_SIZE,
++        (unsigned)LUKS2_KEYSLOTS_SIZE);
++
++    if (jlen <= 0 || (size_t)jlen >= LUKS2_JSON_SIZE)
++        return LUKS2_ERR_INVALID_ARG;
++
++    /* Zero binary header area [0..4096) and write Secondary header first */
++    memset(scratch_16k, 0, LUKS2_BIN_HDR_SIZE);
++    memcpy(scratch_16k, LUKS2_MAGIC_2, 6u);
++    put_be16(scratch_16k + 6u, 2u);
++    put_be64(scratch_16k + 8u, LUKS2_HDR_SIZE);
++    put_be64(scratch_16k + 16u, 1u);
++    memcpy(scratch_16k + 72u, "sha256", 6u);
++    memcpy(scratch_16k + 104u, hdr1_salt, 64u);
++    memcpy(scratch_16k + 168u, uuid_str, 36u);
++    put_be64(scratch_16k + 256u, LUKS2_HDR_SIZE);
 +
 +    uint8_t csum[32];
-+    luks2_sha256(hdr_16k, LUKS2_HDR_SIZE, csum);
-+    memcpy(hdr_16k + 448u, csum, 32u);
++    luks2_sha256(scratch_16k, LUKS2_HDR_SIZE, csum);
++    memcpy(scratch_16k + 448u, csum, 32u);
++
++    if (io(io_ctx, LUKS2_HDR_SIZE / 512u, LUKS2_HDR_SIZE / 512u,
++           scratch_16k, true) != 0)
++        return LUKS2_ERR_IO;
++
++    /* Update changing fields for Primary header (JSON stays in place!) */
++    memcpy(scratch_16k, LUKS2_MAGIC_1, 6u);
++    memcpy(scratch_16k + 104u, hdr0_salt, 64u);
++    put_be64(scratch_16k + 256u, 0u);
++    memset(scratch_16k + 448u, 0, 64u);
++    luks2_sha256(scratch_16k, LUKS2_HDR_SIZE, csum);
++    memcpy(scratch_16k + 448u, csum, 32u);
++
++    if (io(io_ctx, 0u, LUKS2_HDR_SIZE / 512u, scratch_16k, true) != 0)
++        return LUKS2_ERR_IO;
++
++    return LUKS2_OK;
 +}
 +
 +void luks2_knock_compute_hash(const uint8_t salt[16],
@@ -3842,138 +3983,28 @@ index 00000000..d42e7068
 +        return LUKS2_ERR_MEM_TOO_HIGH;
 +    }
 +
-+    /* 2. Stream AFsplit (4000 stripes, SHA-256) + AES-128-XTS to keyslot 0 */
-+    struct luks2_xts_ctx xts;
-+    luks2_xts_set_key(&xts, slot_key);
++    /* 2. Stream AFsplit + AES-128-XTS to keyslot 0 */
++    rc = format_write_keyslot(io, io_ctx, slot_key, master_key, &rng);
 +    luks2_memzero(slot_key, sizeof(slot_key));
-+
-+    uint8_t d[LUKS2_XTS_KEY_SIZE];
-+    uint8_t sec_plain[LUKS2_SECTOR_SIZE];
-+    uint8_t sec_enc[LUKS2_SECTOR_SIZE];
-+    memset(d, 0, sizeof(d));
-+
-+    uint64_t ks_lba = LUKS2_KEYSLOTS_OFFSET / 512u;
-+    uint32_t ks_sectors = LUKS2_KEYSLOT0_SIZE / 512u; /* 256 sectors */
-+    uint32_t stripe_idx = 0;
-+
-+    for (uint32_t s = 0; s < ks_sectors; s++) {
-+        memset(sec_plain, 0, sizeof(sec_plain));
-+        for (unsigned off = 0; off + LUKS2_XTS_KEY_SIZE <= 512u &&
-+             stripe_idx < LUKS2_DEFAULT_STRIPES;
-+             off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
-+            uint8_t *slot_buf = sec_plain + off;
-+            if (stripe_idx + 1u < LUKS2_DEFAULT_STRIPES) {
-+                prng_bytes(&rng, slot_buf, LUKS2_XTS_KEY_SIZE);
-+                for (unsigned b = 0; b < LUKS2_XTS_KEY_SIZE; b++)
-+                    d[b] ^= slot_buf[b];
-+                luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
-+            } else {
-+                for (unsigned b = 0; b < LUKS2_XTS_KEY_SIZE; b++)
-+                    slot_buf[b] = (uint8_t)(d[b] ^ master_key[b]);
-+            }
-+        }
-+        luks2_xts_crypt_sector(&xts, (uint64_t)s, sec_plain, sec_enc, true);
-+        if (io(io_ctx, ks_lba + s, 1u, sec_enc, true) != 0) {
-+            luks2_memzero(&xts, sizeof(xts));
-+            luks2_memzero(d, sizeof(d));
-+            luks2_memzero(sec_plain, sizeof(sec_plain));
-+            luks2_memzero(master_key, sizeof(master_key));
-+            luks2_memzero(&rng, sizeof(rng));
-+            return LUKS2_ERR_IO;
-+        }
-+    }
-+
-+    luks2_memzero(&xts, sizeof(xts));
-+    luks2_memzero(d, sizeof(d));
-+    luks2_memzero(sec_plain, sizeof(sec_plain));
-+    luks2_memzero(sec_enc, sizeof(sec_enc));
 +    luks2_memzero(&rng, sizeof(rng));
-+
-+    /* 3. Compute PBKDF2-HMAC-SHA256 digest of master_key */
-+    uint8_t digest[32];
-+    luks2_pbkdf2_sha256(master_key, sizeof(master_key),
-+                        dig_salt, sizeof(dig_salt),
-+                        LUKS2_DEFAULT_DIGEST_IT, digest, sizeof(digest));
-+
-+    char b64_kdf_salt[64], b64_dig_salt[64], b64_digest[64];
-+    luks2_b64_encode(kdf_salt, sizeof(kdf_salt), b64_kdf_salt, sizeof(b64_kdf_salt));
-+    luks2_b64_encode(dig_salt, sizeof(dig_salt), b64_dig_salt, sizeof(b64_dig_salt));
-+    luks2_b64_encode(digest, sizeof(digest), b64_digest, sizeof(b64_digest));
-+    luks2_memzero(digest, sizeof(digest));
-+
-+    /* 4. Build LUKS2 JSON metadata (with optional yp3-knock token) */
-+    char tokens_json[280];
-+    if (knock && knock->present && knock->decoy != LUKS2_DECOY_NONE &&
-+        knock->len >= LUKS2_KNOCK_MIN_LEN && knock->len <= LUKS2_KNOCK_MAX_LEN) {
-+        char b64_ksalt[32], b64_khash[64];
-+        luks2_b64_encode(knock->salt, sizeof(knock->salt), b64_ksalt, sizeof(b64_ksalt));
-+        luks2_b64_encode(knock->hash, sizeof(knock->hash), b64_khash, sizeof(b64_khash));
-+        snprintf(tokens_json, sizeof(tokens_json),
-+                 "{\"0\":{\"type\":\"yp3-knock\",\"keyslots\":[],"
-+                 "\"decoy\":\"%s\",\"len\":%u,\"salt\":\"%s\",\"hash\":\"%s\"}}",
-+                 decoy_mode_to_str(knock->decoy),
-+                 (unsigned)knock->len,
-+                 b64_ksalt, b64_khash);
-+    } else {
-+        snprintf(tokens_json, sizeof(tokens_json), "{}");
++    if (rc != LUKS2_OK) {
++        luks2_memzero(master_key, sizeof(master_key));
++        return rc;
 +    }
 +
-+    char json[1280];
-+    int jlen = snprintf(json, sizeof(json),
-+        "{\"keyslots\":{\"0\":{\"type\":\"luks2\",\"key_size\":32,"
-+        "\"af\":{\"type\":\"luks1\",\"stripes\":%u,\"hash\":\"sha256\"},"
-+        "\"area\":{\"type\":\"raw\",\"offset\":\"%u\",\"size\":\"%u\","
-+        "\"encryption\":\"aes-xts-plain64\",\"key_size\":32},"
-+        "\"kdf\":{\"type\":\"argon2id\",\"time\":%u,\"memory\":%u,"
-+        "\"cpus\":1,\"salt\":\"%s\"}}},"
-+        "\"tokens\":%s,"
-+        "\"segments\":{\"0\":{\"type\":\"crypt\",\"offset\":\"%u\","
-+        "\"size\":\"dynamic\",\"iv_tweak\":\"0\","
-+        "\"encryption\":\"aes-xts-plain64\",\"sector_size\":512}},"
-+        "\"digests\":{\"0\":{\"type\":\"pbkdf2\",\"keyslots\":[\"0\"],"
-+        "\"segments\":[\"0\"],\"hash\":\"sha256\",\"iterations\":%u,"
-+        "\"salt\":\"%s\",\"digest\":\"%s\"}},"
-+        "\"config\":{\"json_size\":\"%u\",\"keyslots_size\":\"%u\"}}",
-+        (unsigned)LUKS2_DEFAULT_STRIPES,
-+        (unsigned)LUKS2_KEYSLOTS_OFFSET,
-+        (unsigned)LUKS2_KEYSLOT0_SIZE,
-+        (unsigned)argon2_time,
-+        (unsigned)argon2_mem_kib,
-+        b64_kdf_salt,
-+        tokens_json,
-+        (unsigned)LUKS2_DATA_OFFSET_BYTES,
-+        (unsigned)LUKS2_DEFAULT_DIGEST_IT,
-+        b64_dig_salt,
-+        b64_digest,
-+        (unsigned)LUKS2_JSON_SIZE,
-+        (unsigned)LUKS2_KEYSLOTS_SIZE);
-+
-+    if (jlen <= 0 || (size_t)jlen >= sizeof(json)) {
++    /* 3. Write Secondary + Primary LUKS2 headers using scratch_16k */
++    rc = format_write_headers(io, io_ctx, scratch_16k, master_key,
++                              kdf_salt, dig_salt, hdr0_salt, hdr1_salt,
++                              uuid_str, argon2_mem_kib, argon2_time, knock);
++    if (rc != LUKS2_OK) {
 +        luks2_memzero(master_key, sizeof(master_key));
-+        return LUKS2_ERR_INVALID_ARG;
-+    }
-+
-+    /* 5. Write Secondary header first, then Primary header (crash-safe order) */
-+    uint64_t seqid = 1u;
-+    build_luks2_binary_hdr(scratch_16k, true, seqid, hdr1_salt, uuid_str,
-+                           json, (size_t)jlen);
-+    if (io(io_ctx, LUKS2_HDR_SIZE / 512u, LUKS2_HDR_SIZE / 512u,
-+           scratch_16k, true) != 0) {
-+        luks2_memzero(master_key, sizeof(master_key));
-+        return LUKS2_ERR_IO;
-+    }
-+
-+    build_luks2_binary_hdr(scratch_16k, false, seqid, hdr0_salt, uuid_str,
-+                           json, (size_t)jlen);
-+    if (io(io_ctx, 0u, LUKS2_HDR_SIZE / 512u, scratch_16k, true) != 0) {
-+        luks2_memzero(master_key, sizeof(master_key));
-+        return LUKS2_ERR_IO;
++        return rc;
 +    }
 +
 +    memcpy(out->master_key, master_key, LUKS2_XTS_KEY_SIZE);
 +    out->data_offset_lba = LUKS2_DATA_OFFSET_LBA;
 +    out->iv_tweak_base = 0u;
-+    out->seqid = seqid;
++    out->seqid = 1u;
 +    memcpy(out->uuid, uuid_str, sizeof(out->uuid));
 +    out->unlocked_slot = 0u;
 +    luks2_memzero(master_key, sizeof(master_key));
