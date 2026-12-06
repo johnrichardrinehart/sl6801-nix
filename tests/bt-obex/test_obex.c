@@ -127,6 +127,48 @@ static void thread_wait(unsigned int thread_id)
     host_thread_used[thread_id - 1] = false;
 }
 
+/* Rockbox buflib core_alloc_top() / core_free() host shims with cap injection */
+#define MAX_HOST_ALLOCS 16
+static void *host_allocs[MAX_HOST_ALLOCS];
+static size_t host_alloc_limit = (size_t)-1;
+static int host_alloc_live;
+
+static int core_alloc_top(size_t size)
+{
+    if (size > host_alloc_limit)
+        return -1;
+    for (int i = 0; i < MAX_HOST_ALLOCS; i++) {
+        if (!host_allocs[i]) {
+            host_allocs[i] = calloc(1, size);
+            assert(host_allocs[i] != NULL);
+            host_alloc_live++;
+            return i + 1;
+        }
+    }
+    assert(0 && "too many host allocs");
+    return -1;
+}
+
+static void core_pin(int handle)
+{
+    assert(handle >= 1 && handle <= MAX_HOST_ALLOCS && host_allocs[handle - 1]);
+}
+
+static void *core_get_data(int handle)
+{
+    assert(handle >= 1 && handle <= MAX_HOST_ALLOCS && host_allocs[handle - 1]);
+    return host_allocs[handle - 1];
+}
+
+static int core_free(int handle)
+{
+    assert(handle >= 1 && handle <= MAX_HOST_ALLOCS && host_allocs[handle - 1]);
+    free(host_allocs[handle - 1]);
+    host_allocs[handle - 1] = NULL;
+    host_alloc_live--;
+    return 0;
+}
+
 /* Minimal bt_state subset matching firmware/bluetooth/bt.h */
 #define BT_HDR 9
 #define BT_TX_SIZE (BT_HDR + 400)
@@ -138,7 +180,7 @@ static void thread_wait(unsigned int thread_id)
 #define HFP_AG_CHANNEL 1
 #define OBEX_OPP_CHANNEL 2
 #define OBEX_RFCOMM_MTU 1011
-#define OBEX_RX_CREDITS 14
+#define OBEX_RX_CREDITS 7
 #define OBEX_MAX_PACKET 0xfffe
 #define OBEX_WBUF_SIZE 16384
 #define OBEX_WBUF_SLOTS 3
@@ -180,6 +222,11 @@ struct obex_wslot {
     uint8_t data[OBEX_WBUF_SIZE];
 };
 
+struct obex_io {
+    long stack[OBEX_IO_STACK / sizeof(long)];
+    struct obex_wslot wslots[];
+};
+
 struct bt_obex {
     bool ch_open;
     bool connected;
@@ -194,7 +241,10 @@ struct bt_obex {
     uint8_t op;
     uint8_t hdr_id;
     uint8_t drain_rsp;
+    uint8_t io_slots;
     int fd;
+    int io_handle;
+    struct obex_io *io;
     unsigned int io_thread;
     struct semaphore io_free;
     struct semaphore io_full;
@@ -212,8 +262,6 @@ struct bt_obex {
     char final_path[OBEX_PATH_MAX];
     char last_name[OBEX_NAME_MAX];
     uint8_t hbuf[OBEX_HBUF_SIZE];
-    struct obex_wslot wslots[OBEX_WBUF_SLOTS];
-    long io_stack[OBEX_IO_STACK / sizeof(long)];
 };
 
 struct bt_state {
@@ -335,6 +383,8 @@ static void rfcomm_send(size_t len)
 
 static void reset_env(void)
 {
+    assert(host_alloc_live == 0);
+    host_alloc_limit = (size_t)-1;
     memset(&g_bt, 0, sizeof g_bt);
     g_bt.obex.fd = -1;
     cap_rfcomm_cnt = 0;
@@ -794,6 +844,59 @@ static void test_large_streaming_and_1byte_chunks(void)
     free(got);
     free(pkt);
     obex_closed();
+    assert(host_alloc_live == 0);
+}
+
+static void test_low_memory_fallbacks(void)
+{
+    const size_t limits[] = {
+        sizeof(struct obex_io) + 2 * sizeof(struct obex_wslot), /* 2-slot async */
+        sizeof(struct obex_io) + 1 * sizeof(struct obex_wslot), /* 1-slot sync */
+        0,                                                      /* 0-slot direct */
+    };
+    const uint8_t want_slots[] = { 2, 1, 0 };
+    const size_t total = 40000;
+    uint8_t *src = malloc(total);
+    uint8_t *got = malloc(total + 16);
+    uint8_t *pkt = malloc(OBEX_MAX_PACKET);
+    assert(src && got && pkt);
+    for (size_t i = 0; i < total; i++)
+        src[i] = (uint8_t)((i * 53u + 7u) & 0xffu);
+
+    for (size_t k = 0; k < 3; k++) {
+        reset_env();
+        host_alloc_limit = limits[k];
+        obex_open();
+        assert(g_bt.obex.io_slots == want_slots[k]);
+        assert((g_bt.obex.io_thread != 0) == (want_slots[k] >= 2));
+        send_connect(32767);
+
+        char fname[64];
+        snprintf(fname, sizeof fname, "lowmem-%u.bin", (unsigned)want_slots[k]);
+        size_t off = 3;
+        off += append_ascii_name(pkt + off, fname);
+        pkt[off++] = 0x49;
+        put_be16(pkt + off, (uint16_t)(3 + total));
+        off += 2;
+        memcpy(pkt + off, src, total);
+        off += total;
+        pkt[0] = 0x82;
+        put_be16(pkt + 1, (uint16_t)off);
+        cap_rfcomm_cnt = 0;
+        feed_chunked(pkt, off, OBEX_RFCOMM_MTU);
+        assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xa0);
+
+        char path[400];
+        snprintf(path, sizeof path, "%s/%s", test_inbox_dir, fname);
+        read_file_exact(path, got, total);
+        assert(memcmp(src, got, total) == 0);
+        obex_closed();
+        assert(host_alloc_live == 0);
+    }
+
+    free(src);
+    free(got);
+    free(pkt);
 }
 
 static void test_sdp_and_rfcomm_integration(void)
@@ -866,7 +969,7 @@ static void test_sdp_and_rfcomm_integration(void)
     assert(get_le16(cap_l2cap[0] + 3 + 2 + 4) == OBEX_RFCOMM_MTU);
     assert(cap_l2cap[0][3 + 2 + 7] == 7);
 
-    /* Remote initiator sends SABM(dlci=4); verify UA + MSC + extra credits -> 12 */
+    /* Remote initiator sends SABM(dlci=4); verify UA + MSC with 7 credits */
     uint8_t sabm4[4] = { (uint8_t)(0x03 | (4 << 2)), 0x3f, 0x01, 0 };
     sabm4[3] = fcs(sabm4, 3);
     cap_l2cap_cnt = 0;
@@ -874,7 +977,7 @@ static void test_sdp_and_rfcomm_integration(void)
     assert(obex_active());
     assert(hfp_open_cnt == 0);
     assert(g_bt.rfcomm.rx_credits == OBEX_RX_CREDITS);
-    assert(cap_l2cap_cnt == 3); /* UA, MSC, UIH credit grant */
+    assert(cap_l2cap_cnt == 2); /* UA, MSC */
 
     /* Remote sends UIH(dlci=4) containing OBEX CONNECT */
     uint8_t uih[11] = {
@@ -912,7 +1015,9 @@ int main(void)
     test_sanitization_and_dedup();
     test_abort_usb_oversized_and_unknown();
     test_large_streaming_and_1byte_chunks();
+    test_low_memory_fallbacks();
     test_sdp_and_rfcomm_integration();
+    assert(host_alloc_live == 0);
 
     printf("ALL BT-OBEX TESTS PASSED\n");
     return 0;

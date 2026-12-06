@@ -60,7 +60,7 @@ index 96d5ef0..31fab23 100644
      } else if (ev->id == SYS_USB_DISCONNECTED) {
          bt->usb = false;
 diff --git a/firmware/bluetooth/bt.h b/firmware/bluetooth/bt.h
-index 56f224b..61686dc 100644
+index 56f224b..9874b37 100644
 --- a/firmware/bluetooth/bt.h
 +++ b/firmware/bluetooth/bt.h
 @@ -49,8 +49,13 @@
@@ -68,7 +68,7 @@ index 56f224b..61686dc 100644
  
  #define BT_STACK_SIZE   2560    /* thread stack, bytes */
 +#ifdef HAVE_BLUETOOTH_OBEX
-+#define BT_RX_RING      16384   /* received H4 packets; holds full OBEX window */
++#define BT_RX_RING      9216    /* 7x 3-DH5 + wrap + HCI events (overflow-proof) */
 +#define BT_MTU          1021    /* fits one 3-DH5 EDR baseband packet */
 +#else
  #define BT_RX_RING      2048    /* received H4 packets */
@@ -77,7 +77,7 @@ index 56f224b..61686dc 100644
  
  /* Header sizes; BT_HDR is all of them, in front of an L2CAP payload */
  #define H4_HDR          1       /* packet indicator (BT_H4_*) */
-@@ -236,6 +241,59 @@ struct hfp {
+@@ -236,6 +241,64 @@ struct hfp {
      char line[HFP_LINE_MAX];
  };
  
@@ -85,7 +85,7 @@ index 56f224b..61686dc 100644
 +/* OBEX Object Push server (obex.c) */
 +#define OBEX_OPP_CHANNEL    2       /* our RFCOMM server channel (SDP record) */
 +#define OBEX_RFCOMM_MTU     1011    /* 1011 + 6 RFCOMM + 4 L2CAP = 1021 (3-DH5) */
-+#define OBEX_RX_CREDITS     14      /* frames in flight (< BT_RX_RING) */
++#define OBEX_RX_CREDITS     7       /* matches PN k=7; guaranteed <= BT_RX_RING */
 +#define OBEX_MAX_PACKET     0xfffe  /* advertised Max OBEX Packet Length */
 +#define OBEX_WBUF_SIZE      16384   /* 16 KiB FAT32 multi-block write slot */
 +#define OBEX_WBUF_SLOTS     3       /* 48 KiB async SD write queue */
@@ -97,13 +97,17 @@ index 56f224b..61686dc 100644
 +    uint16_t len;
 +    uint8_t data[OBEX_WBUF_SIZE];
 +};
++struct obex_io {
++    long stack[OBEX_IO_STACK / sizeof(long)];
++    struct obex_wslot wslots[];
++};
 +struct bt_obex {
 +    bool ch_open;                   /* RFCOMM OBEX channel is up */
 +    bool connected;                 /* OBEX CONNECT completed */
 +    bool receiving;                 /* PUT in progress */
 +    bool boosted;                   /* cpu_boost(true) held for transfer */
 +    bool has_body;                  /* current PUT packet carried BODY/EOB */
-+    bool slot_held;                 /* bt_thread owns wslots[q_head % SLOTS] */
++    bool slot_held;                 /* bt_thread owns wslots[q_head % slots] */
 +    volatile bool io_stop;          /* ask io_thread to exit */
 +    volatile bool io_sync_req;      /* ask io_thread to signal io_done */
 +    volatile bool io_err;           /* background SD write() failed */
@@ -111,7 +115,10 @@ index 56f224b..61686dc 100644
 +    uint8_t op;                     /* current OBEX request opcode */
 +    uint8_t hdr_id;                 /* current PUT header identifier */
 +    uint8_t drain_rsp;              /* response sent once OBX_DRAIN finishes */
++    uint8_t io_slots;               /* allocated write slots (0..OBEX_WBUF_SLOTS) */
 +    int fd;                         /* open temporary file, -1 if none */
++    int io_handle;                  /* core_alloc_top() handle, 0 if none */
++    struct obex_io *io;             /* pinned dynamic async I/O arena */
 +    unsigned int io_thread;         /* background SD writer thread ID */
 +    struct semaphore io_free;       /* free slots available to bt_thread */
 +    struct semaphore io_full;       /* queued slots / sync wakeups */
@@ -129,15 +136,13 @@ index 56f224b..61686dc 100644
 +    char final_path[OBEX_PATH_MAX]; /* destination path on commit */
 +    char last_name[OBEX_NAME_MAX];  /* last completed filename */
 +    uint8_t hbuf[OBEX_HBUF_SIZE];   /* header scratch buffer */
-+    struct obex_wslot wslots[OBEX_WBUF_SLOTS];
-+    long io_stack[OBEX_IO_STACK / sizeof(long)];
 +};
 +#endif
 +
  /* HID host (hid.c): the input device's channels and the keys it holds
   * (K_* bits) */
  struct hid {
-@@ -315,6 +373,9 @@ struct bt_state {
+@@ -315,6 +378,9 @@ struct bt_state {
      struct avrcp avrcp;
      struct rfcomm rfcomm;
      struct hfp hfp;
@@ -147,7 +152,7 @@ index 56f224b..61686dc 100644
  #ifdef HAVE_BLUETOOTH_HID
      struct hid hid;
  #endif
-@@ -414,6 +475,19 @@ void hfp_open(void);
+@@ -414,6 +480,19 @@ void hfp_open(void);
  void hfp_rx(const uint8_t *p, size_t len);
  void hfp_closed(void);
  
@@ -265,25 +270,24 @@ index f1ac816..26c6aa7 100644
  void hci_drop_silent(void)
 diff --git a/firmware/bluetooth/obex.c b/firmware/bluetooth/obex.c
 new file mode 100644
-index 0000000..6bef235
+index 0000000..3c90b62
 --- /dev/null
 +++ b/firmware/bluetooth/obex.c
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,863 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* OBEX Object Push Profile (IrOBEX 1.2 / OPP 1.2) server over RFCOMM.
 + *
 + * Accepts inbound OBEX CONNECT, PUT (single or multi-packet), ABORT and
 + * DISCONNECT on OBEX_OPP_CHANNEL. Incoming BODY and END_OF_BODY payloads
-+ * stream into a 3x16 KiB ring queue drained by a lower-priority background
-+ * writer thread (obex_io_thread), so bt_thread never stalls on SD card
-+ * multi-block writes or flash erase pauses.
-+ *
-+ * All state lives in bt->obex (allocated with struct bt_state); no heap
-+ * allocations occur during transfer. */
++ * stream into a dynamic 3x16 KiB ring queue (allocated via core_alloc_top
++ * only while an OBEX channel is open, leaving audiobuf free for playback)
++ * drained by a background writer thread (obex_io_thread). */
 +#ifndef OBEX_HOST_TEST
 +#include "bt.h"
 +#include <stdio.h>
 +#include <string.h>
++#include "core_alloc.h"
++#include "core_alloc_top.h"
 +#include "dir.h"
 +#include "file.h"
 +#include "string-extra.h"
@@ -378,7 +382,7 @@ index 0000000..6bef235
 +        for (;;) {
 +            while (o->q_tail != o->q_head) {
 +                __sync_synchronize();
-+                struct obex_wslot *s = &o->wslots[o->q_tail % OBEX_WBUF_SLOTS];
++                struct obex_wslot *s = &o->io->wslots[o->q_tail % o->io_slots];
 +                if (!o->io_err && o->fd >= 0 && s->len) {
 +                    if (!write_all(o->fd, s->data, s->len))
 +                        o->io_err = true;
@@ -407,7 +411,7 @@ index 0000000..6bef235
 +
 +static void io_start(struct bt_obex *o)
 +{
-+    if (o->io_thread)
++    if (o->io_handle > 0)
 +        return;
 +    o->io_stop = false;
 +    o->io_sync_req = false;
@@ -415,13 +419,37 @@ index 0000000..6bef235
 +    o->q_head = 0;
 +    o->q_tail = 0;
 +    o->slot_held = false;
-+    semaphore_init(&o->io_free, OBEX_WBUF_SLOTS, OBEX_WBUF_SLOTS);
-+    semaphore_init(&o->io_full, OBEX_WBUF_SLOTS + 2, 0);
++    o->io_slots = 0;
++    o->io = NULL;
++    o->io_thread = 0;
++
++    /* Allocate async write ring from audiobuf only while OBEX is open,
++     * stepping down slot count if audio playback holds most of the heap. */
++    for (unsigned n = OBEX_WBUF_SLOTS; n >= 1; n--) {
++        size_t sz = sizeof(struct obex_io) + n * sizeof(struct obex_wslot);
++        int h = core_alloc_top(sz);
++        if (h > 0) {
++            core_pin(h);
++            o->io_handle = h;
++            o->io = core_get_data(h);
++            o->io_slots = (uint8_t)n;
++            break;
++        }
++    }
++    if (!o->io)
++        return;
++
++    semaphore_init(&o->io_free, o->io_slots, o->io_slots);
++    semaphore_init(&o->io_full, o->io_slots + 2, 0);
 +    semaphore_init(&o->io_done, 1, 0);
-+    o->io_thread = create_thread(obex_io_thread, o->io_stack,
-+                                 sizeof o->io_stack, 0,
-+                                 "obex_io" IF_PRIO(, PRIORITY_BACKGROUND)
-+                                 IF_COP(, CPU));
++    if (o->io_slots >= 2) {
++        o->io_thread = create_thread(obex_io_thread, o->io->stack,
++                                     sizeof o->io->stack, 0,
++                                     "obex_io" IF_PRIO(, PRIORITY_BACKGROUND)
++                                     IF_COP(, CPU));
++    }
++    logf("bt: obex io %u slots (%s)", o->io_slots,
++         o->io_thread ? "async" : "sync");
 +}
 +
 +static void io_release_held(struct bt_obex *o)
@@ -445,39 +473,49 @@ index 0000000..6bef235
 +
 +static void io_stop(struct bt_obex *o)
 +{
-+    if (!o->io_thread)
-+        return;
-+    io_release_held(o);
-+    __sync_synchronize();
-+    o->io_stop = true;
-+    __sync_synchronize();
-+    semaphore_release(&o->io_full);
-+    thread_wait(o->io_thread);
-+    o->io_thread = 0;
++    if (o->io_thread) {
++        io_release_held(o);
++        __sync_synchronize();
++        o->io_stop = true;
++        __sync_synchronize();
++        semaphore_release(&o->io_full);
++        thread_wait(o->io_thread);
++        o->io_thread = 0;
++    } else {
++        io_release_held(o);
++    }
++    if (o->io_handle > 0) {
++        core_free(o->io_handle);
++        o->io_handle = 0;
++        o->io = NULL;
++        o->io_slots = 0;
++    }
 +}
 +
 +static struct obex_wslot *io_acquire_slot(struct bt_obex *o)
 +{
++    if (!o->io)
++        return NULL;
 +    if (!o->slot_held) {
 +        semaphore_wait(&o->io_free, TIMEOUT_BLOCK);
 +        o->slot_held = true;
-+        o->wslots[o->q_head % OBEX_WBUF_SLOTS].len = 0;
++        o->io->wslots[o->q_head % o->io_slots].len = 0;
 +    }
-+    return &o->wslots[o->q_head % OBEX_WBUF_SLOTS];
++    return &o->io->wslots[o->q_head % o->io_slots];
 +}
 +
 +static bool io_submit_slot(struct bt_obex *o)
 +{
-+    if (!o->slot_held)
++    if (!o->slot_held || !o->io)
 +        return !o->io_err;
-+    struct obex_wslot *s = &o->wslots[o->q_head % OBEX_WBUF_SLOTS];
++    struct obex_wslot *s = &o->io->wslots[o->q_head % o->io_slots];
 +    o->slot_held = false;
 +    if (!s->len) {
 +        semaphore_release(&o->io_free);
 +        return !o->io_err;
 +    }
 +    if (!o->io_thread) {
-+        /* Fallback if thread creation failed */
++        /* 1-slot sync mode or thread creation fallback */
 +        bool ok = !o->io_err && o->fd >= 0 && write_all(o->fd, s->data, s->len);
 +        if (!ok)
 +            o->io_err = true;
@@ -1048,6 +1086,21 @@ index 0000000..6bef235
 +
 +        case OBX_BODY_STREAM: {
 +            struct obex_wslot *slot = io_acquire_slot(o);
++            if (!slot) {
++                size_t take = MIN(len, (size_t)o->hdr_rem);
++                if (!write_all(o->fd, p, take)) {
++                    fail_put(o, OBEX_RSP_SERVER_ERR);
++                    break;
++                }
++                p += take;
++                len -= take;
++                o->hdr_rem -= (uint16_t)take;
++                o->pkt_rem -= (uint16_t)take;
++                o->bytes_written += (uint32_t)take;
++                if (o->hdr_rem == 0)
++                    o->state = OBX_HDR_ID;
++                break;
++            }
 +            size_t space = OBEX_WBUF_SIZE - slot->len;
 +            size_t take = MIN(len, MIN((size_t)o->hdr_rem, space));
 +            memcpy(slot->data + slot->len, p, take);
@@ -1085,7 +1138,7 @@ index 0000000..6bef235
 +    }
 +}
 diff --git a/firmware/bluetooth/rfcomm.c b/firmware/bluetooth/rfcomm.c
-index c5782c3..0afbe90 100644
+index c5782c3..6185677 100644
 --- a/firmware/bluetooth/rfcomm.c
 +++ b/firmware/bluetooth/rfcomm.c
 @@ -100,6 +100,41 @@ uint8_t *rfcomm_data(void)
@@ -1268,7 +1321,7 @@ index c5782c3..0afbe90 100644
              if (r->initiator)
                  l2cap_close(r->l2);
          }
-@@ -356,10 +416,20 @@ static void frame_rx(const uint8_t *p, size_t n)
+@@ -356,10 +416,24 @@ static void frame_rx(const uint8_t *p, size_t n)
              r->tx_credits = MIN(r->tx_credits + credits, 255);
              if (len && r->cfc && r->rx_credits)
                  r->rx_credits--;
@@ -1286,7 +1339,11 @@ index c5782c3..0afbe90 100644
 +            }
 +            if (r->cfc) {
 +                uint8_t target = rx_credit_target(r);
-+                uint8_t low = target > 8 ? (uint8_t)(target - 6) : (uint8_t)(target / 2);
++                uint8_t low = (uint8_t)(target / 2);
++#ifdef HAVE_BLUETOOTH_OBEX
++                if (is_obex_dlci(r, dlci) && target > 3)
++                    low = (uint8_t)(target - 3);
++#endif
 +                if (r->rx_credits <= low)
 +                    uih_send(dlci, 0);      /* more credits */
 +            }
