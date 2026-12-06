@@ -74,10 +74,10 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..e48fc2ee
+index 00000000..96938061
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1424 @@
+@@ -0,0 +1,1463 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -500,7 +500,7 @@ index 00000000..e48fc2ee
 +    }
 +
 +    kr->hold_ticks += dt;
-+    if (kr->active == LUKS2_BTN_CENTER && kr->hold_ticks >= 80u) {
++    if (kr->active == LUKS2_BTN_CENTER && kr->hold_ticks >= 70u) {
 +        kr->hold_fired = true;
 +        return KEY_HOLD_C;
 +    }
@@ -525,7 +525,7 @@ index 00000000..e48fc2ee
 +    if (!kr->active || kr->hold_fired || kr->hold_ticks < 20u)
 +        return 0u;
 +    uint32_t thr = 0u;
-+    if (kr->active == LUKS2_BTN_CENTER)      { thr = 80u;  *lbl = "Submit..."; }
++    if (kr->active == LUKS2_BTN_CENTER)      { thr = 70u;  *lbl = "Submit..."; }
 +    else if (kr->active == LUKS2_BTN_LEFT)   { thr = 60u;  *lbl = "Back..."; }
 +    else if (kr->active == LUKS2_BTN_DOWN)   { thr = 100u; *lbl = "Clear..."; }
 +    else if (kr->active == LUKS2_BTN_UP)     { thr = 100u; *lbl = "USB / Alt..."; }
@@ -653,6 +653,7 @@ index 00000000..e48fc2ee
 +    memset(&kr, 0, sizeof(kr));
 +    uint8_t prev_raw = 0xffu;
 +    long prev_tick = current_tick;
++    uint32_t last_hpct = 0u;
 +    bool need_redraw = true;
 +
 +    wait_all_buttons_released();
@@ -777,8 +778,11 @@ index 00000000..e48fc2ee
 +
 +        const char *hlbl = "";
 +        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        if (hpct > 0u)
++        uint32_t hpct_q = (hpct / 10u) * 10u;
++        if (hpct_q != last_hpct) {
++            last_hpct = hpct_q;
 +            need_redraw = true;
++        }
 +
 +        if (need_redraw) {
 +            need_redraw = false;
@@ -888,15 +892,24 @@ index 00000000..e48fc2ee
 +    wait_all_buttons_released();
 +    button_set_power_hold(false);
 +
-+    uint32_t hold_c = 0;
-+    uint8_t prev = 0;
++    uint32_t hold_ticks = 0u;
++    uint32_t last_pct = 999u;
++    uint8_t prev = 0xffu;
++    long prev_tick = current_tick;
++    uint32_t last_hpct = 0u;
++    bool redraw = true;
 +
 +    for (;;) {
 +        backlight_on();
++        long now = current_tick;
++        uint32_t dt = (now > prev_tick) ? (uint32_t)(now - prev_tick) : 1u;
++        prev_tick = now;
++
 +        uint8_t cur = read_btn_mask();
 +        if (cur != prev) {
 +            entropy_add_edge(ep, cur);
 +            prev = cur;
++            redraw = true;
 +        }
 +        if (cur == LUKS2_BTN_LEFT) {
 +            button_set_power_hold(true);
@@ -904,28 +917,39 @@ index 00000000..e48fc2ee
 +            return false;
 +        }
 +        if (cur == LUKS2_BTN_CENTER) {
-+            hold_c++;
-+            if (hold_c >= 80u) {
++            hold_ticks += dt;
++            if (hold_ticks >= 60u) {
 +                button_set_power_hold(true);
 +                wait_all_buttons_released();
 +                return true;
 +            }
 +        } else {
-+            hold_c = 0;
++            hold_ticks = 0u;
 +        }
 +
-+        lcd_clear_display();
-+        draw_header_bar(true, "EMPTY FAT32 SD");
-+        lcd_puts(0, 3, "Encrypt SD card with");
-+        lcd_puts(0, 4, "LUKS2 Argon2id?");
-+        lcd_puts(0, 6, "7-word pass (77 bits)");
-+        lcd_puts(0, 7, "+ custom boot knock");
-+        if (hold_c > 15u)
-+            draw_progress_bar(82, (hold_c * 100u) / 80u);
-+        lcd_hline(0, 127, 118);
-+        lcd_puts(0, 16, "Hold C: Encrypt LUKS2");
-+        lcd_puts(0, 18, "Press L: Skip (plain)");
-+        lcd_update();
++        uint32_t pct = (hold_ticks >= 10u) ? ((hold_ticks * 100u) / 60u) : 0u;
++        if (pct > 100u) pct = 100u;
++        uint32_t pct_q = (pct / 10u) * 10u;
++        if (pct_q != last_pct) {
++            last_pct = pct_q;
++            redraw = true;
++        }
++
++        if (redraw) {
++            redraw = false;
++            lcd_clear_display();
++            draw_header_bar(true, "EMPTY FAT32 SD");
++            lcd_puts(0, 3, "Encrypt SD card with");
++            lcd_puts(0, 4, "LUKS2 Argon2id?");
++            lcd_puts(0, 6, "7-word pass (77 bits)");
++            lcd_puts(0, 7, "+ custom boot knock");
++            if (pct > 0u)
++                draw_progress_bar(82, pct);
++            lcd_hline(0, 127, 118);
++            lcd_puts(0, 16, "Hold C: Encrypt LUKS2");
++            lcd_puts(0, 18, "Press L: Skip (plain)");
++            lcd_update();
++        }
 +        sleep(1);
 +    }
 +}
@@ -950,6 +974,7 @@ index 00000000..e48fc2ee
 +    memset(&kr, 0, sizeof(kr));
 +    uint8_t prev = 0xffu;
 +    long prev_tick = current_tick;
++    uint32_t last_hpct = 0u;
 +    bool redraw = true;
 +
 +    wait_all_buttons_released();
@@ -999,6 +1024,7 @@ index 00000000..e48fc2ee
 +    memset(&kr, 0, sizeof(kr));
 +    uint8_t prev = 0xffu;
 +    long prev_tick = current_tick;
++    uint32_t last_hpct = 0u;
 +    bool redraw = true;
 +    char msg[24] = "";
 +
@@ -1048,7 +1074,11 @@ index 00000000..e48fc2ee
 +
 +        const char *hlbl = "";
 +        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        if (hpct > 0u) redraw = true;
++        uint32_t hpct_q = (hpct / 10u) * 10u;
++        if (hpct_q != last_hpct) {
++            last_hpct = hpct_q;
++            redraw = true;
++        }
 +
 +        if (redraw) {
 +            redraw = false;
@@ -1121,6 +1151,7 @@ index 00000000..e48fc2ee
 +static void collect_extra_entropy(struct entropy_pool *ep, uint32_t min_edges)
 +{
 +    uint8_t prev = read_btn_mask();
++    uint32_t last_edges = UINT32_MAX;
 +    button_set_power_hold(false);
 +    while (ep->edges < min_edges) {
 +        backlight_on();
@@ -1129,15 +1160,18 @@ index 00000000..e48fc2ee
 +            entropy_add_edge(ep, cur);
 +            prev = cur;
 +        }
-+        lcd_clear_display();
-+        lcd_puts(0, 1, "GENERATE ENTROPY");
-+        lcd_puts(0, 3, "Tap keys randomly for");
-+        lcd_puts(0, 4, "master key + words:");
-+        uint32_t pct = (ep->edges * 100u) / min_edges;
-+        draw_progress_bar(56, pct);
-+        lcd_putsf(0, 10, "    %u / %u events",
-+                  (unsigned)ep->edges, (unsigned)min_edges);
-+        lcd_update();
++        if (ep->edges != last_edges) {
++            last_edges = ep->edges;
++            lcd_clear_display();
++            draw_header_bar(false, "GENERATE ENTROPY");
++            lcd_puts(0, 3, "Tap keys randomly for");
++            lcd_puts(0, 4, "master key + words:");
++            uint32_t pct = (ep->edges * 100u) / min_edges;
++            draw_progress_bar(64, pct);
++            lcd_putsf(0, 11, "    %u / %u events",
++                      (unsigned)ep->edges, (unsigned)min_edges);
++            lcd_update();
++        }
 +        sleep(1);
 +    }
 +    button_set_power_hold(true);
@@ -1159,6 +1193,7 @@ index 00000000..e48fc2ee
 +    memset(&kr, 0, sizeof(kr));
 +    uint8_t prev = 0xffu;
 +    long prev_tick = current_tick;
++    uint32_t last_hpct = 0u;
 +    bool redraw = true;
 +
 +    wait_all_buttons_released();
@@ -1201,7 +1236,11 @@ index 00000000..e48fc2ee
 +
 +        const char *hlbl = "";
 +        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        if (hpct > 0u) redraw = true;
++        uint32_t hpct_q = (hpct / 10u) * 10u;
++        if (hpct_q != last_hpct) {
++            last_hpct = hpct_q;
++            redraw = true;
++        }
 +
 +        if (redraw) {
 +            redraw = false;
