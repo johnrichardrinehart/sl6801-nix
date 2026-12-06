@@ -1688,7 +1688,7 @@ index 00000000..887ed176
 +#endif /* YP3_LUKS2_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.c b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 new file mode 100644
-index 00000000..f920d829
+index 00000000..d071b9a4
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 @@ -0,0 +1,988 @@
@@ -1777,7 +1777,7 @@ index 00000000..f920d829
 +/* ------------------------------------------------------------------ */
 +/* SHA-256 (FIPS 180-4)                                                */
 +
-+static const uint32_t sha256_k[64] = {
++LUKS2_IRODATA static const uint32_t sha256_k[64] = {
 +    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
 +    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
 +    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -1796,7 +1796,7 @@ index 00000000..f920d829
 +    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 +};
 +
-+static void sha256_compress(uint32_t state[8], const uint8_t block[64])
++LUKS2_ICODE static void sha256_compress(uint32_t state[8], const uint8_t block[64])
 +{
 +    uint32_t w[64];
 +    for (int i = 0; i < 16; i++)
@@ -1826,7 +1826,7 @@ index 00000000..f920d829
 +    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 +}
 +
-+void luks2_sha256_init(struct luks2_sha256_ctx *ctx)
++LUKS2_ICODE void luks2_sha256_init(struct luks2_sha256_ctx *ctx)
 +{
 +    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
 +    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
@@ -1836,7 +1836,7 @@ index 00000000..f920d829
 +    ctx->buf_len = 0;
 +}
 +
-+void luks2_sha256_update(struct luks2_sha256_ctx *ctx, const void *data, size_t len)
++LUKS2_ICODE void luks2_sha256_update(struct luks2_sha256_ctx *ctx, const void *data, size_t len)
 +{
 +    const uint8_t *p = (const uint8_t *)data;
 +    ctx->total_len += len;
@@ -1865,7 +1865,7 @@ index 00000000..f920d829
 +    }
 +}
 +
-+void luks2_sha256_final(struct luks2_sha256_ctx *ctx, uint8_t out[LUKS2_SHA256_SIZE])
++LUKS2_ICODE void luks2_sha256_final(struct luks2_sha256_ctx *ctx, uint8_t out[LUKS2_SHA256_SIZE])
 +{
 +    uint64_t bit_len = ctx->total_len * 8u;
 +    ctx->buf[ctx->buf_len++] = 0x80u;
@@ -1926,7 +1926,7 @@ index 00000000..f920d829
 +    luks2_memzero(inner_hash, sizeof(inner_hash));
 +}
 +
-+void luks2_pbkdf2_sha256(const uint8_t *pwd, size_t pwd_len,
++LUKS2_ICODE void luks2_pbkdf2_sha256(const uint8_t *pwd, size_t pwd_len,
 +                         const uint8_t *salt, size_t salt_len,
 +                         uint32_t iterations,
 +                         uint8_t *out, size_t out_len)
@@ -2190,7 +2190,7 @@ index 00000000..f920d829
 +    ARGON2_GB(v3, v4,  v9, v14); \
 +} while (0)
 +
-+static void argon2_fill_block(const uint64_t *prev, const uint64_t *ref,
++LUKS2_ICODE static void argon2_fill_block(const uint64_t *prev, const uint64_t *ref,
 +                              uint64_t *next, bool with_xor,
 +                              uint64_t *tmp_r, uint64_t *tmp_z)
 +{
@@ -2595,7 +2595,7 @@ index 00000000..f920d829
 +/* ------------------------------------------------------------------ */
 +/* LUKS1 anti-forensic diffusion (SHA-256)                             */
 +
-+void luks2_af_diffuse_sha256(uint8_t *buf, size_t len)
++LUKS2_ICODE void luks2_af_diffuse_sha256(uint8_t *buf, size_t len)
 +{
 +    uint32_t full = (uint32_t)(len / LUKS2_SHA256_SIZE);
 +    size_t rem = len % LUKS2_SHA256_SIZE;
@@ -2817,10 +2817,10 @@ index 00000000..298c3cfa
 +#endif /* YP3_LUKS2_CRYPTO_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.c b/firmware/target/arm/sl6801/yp3/luks2_format.c
 new file mode 100644
-index 00000000..9267eeb7
+index 00000000..3d637c16
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.c
-@@ -0,0 +1,1797 @@
+@@ -0,0 +1,1813 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -3732,8 +3732,16 @@ index 00000000..9267eeb7
 +        luks2_memzero(slot_key, sizeof(slot_key));
 +
 +        uint8_t d[LUKS2_XTS_KEY_SIZE];
-+        uint8_t sec[LUKS2_SECTOR_SIZE];
++        uint8_t sec_fallback[LUKS2_SECTOR_SIZE];
 +        memset(d, 0, sizeof(d));
++
++        /* Reuse already-wiped Argon2id region_b (>= 16 KiB) for batched 32-sector reads */
++        uint8_t *ks_buf = sec_fallback;
++        uint32_t batch_max = 1u;
++        if (argon_mem && argon_mem->region_b && argon_mem->region_b_blocks >= 16u) {
++            ks_buf = (uint8_t *)argon_mem->region_b;
++            batch_max = 32u;
++        }
 +
 +        uint64_t area_lba = ks->area_offset / 512u;
 +        uint32_t stripes = ks->af_stripes;
@@ -3742,24 +3750,32 @@ index 00000000..9267eeb7
 +        uint32_t stripe_idx = 0;
 +        int io_rc = 0;
 +
-+        for (uint32_t s = 0; s < total_sectors && stripe_idx < stripes; s++) {
-+            if (io(io_ctx, area_lba + s, 1u, sec, false) != 0) {
++        for (uint32_t s = 0; s < total_sectors && stripe_idx < stripes; ) {
++            uint32_t n = total_sectors - s;
++            if (n > batch_max)
++                n = batch_max;
++            if (io(io_ctx, area_lba + s, n, ks_buf, false) != 0) {
 +                io_rc = LUKS2_ERR_IO;
 +                break;
 +            }
-+            luks2_xts_crypt_sector(&xts, (uint64_t)s, sec, sec, false);
++            for (uint32_t j = 0; j < n && stripe_idx < stripes; j++) {
++                uint8_t *sec = ks_buf + (size_t)j * LUKS2_SECTOR_SIZE;
++                luks2_xts_crypt_sector(&xts, (uint64_t)(s + j), sec, sec, false);
 +
-+            for (unsigned off = 0; off + LUKS2_XTS_KEY_SIZE <= 512u && stripe_idx < stripes;
-+                 off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
-+                for (unsigned b = 0; b < LUKS2_XTS_KEY_SIZE; b++)
-+                    d[b] ^= sec[off + b];
-+                if (stripe_idx + 1u < stripes)
-+                    luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
++                for (unsigned off = 0; off + LUKS2_XTS_KEY_SIZE <= 512u && stripe_idx < stripes;
++                     off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
++                    for (unsigned b = 0; b < LUKS2_XTS_KEY_SIZE; b++)
++                        d[b] ^= sec[off + b];
++                    if (stripe_idx + 1u < stripes)
++                        luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
++                }
 +            }
++            s += n;
 +        }
 +
 +        luks2_memzero(&xts, sizeof(xts));
-+        luks2_memzero(sec, sizeof(sec));
++        luks2_memzero(ks_buf, (size_t)batch_max * LUKS2_SECTOR_SIZE);
++        luks2_memzero(sec_fallback, sizeof(sec_fallback));
 +
 +        if (io_rc != 0) {
 +            luks2_memzero(d, sizeof(d));
