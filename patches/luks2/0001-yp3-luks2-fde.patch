@@ -1,5 +1,5 @@
 diff --git a/apps/main.c b/apps/main.c
-index 1dcc992d..c5f4e077 100644
+index 1dcc992d..7ea45ed6 100644
 --- a/apps/main.c
 +++ b/apps/main.c
 @@ -409,8 +409,12 @@ static void init_tagcache(void)
@@ -26,7 +26,7 @@ index 1dcc992d..c5f4e077 100644
  #include "errno.h"
  
  static void init(void) INIT_ATTR;
-@@ -674,6 +681,28 @@ static void init(void)
+@@ -674,6 +681,32 @@ static void init(void)
      }
  #endif
  
@@ -39,6 +39,7 @@ index 1dcc992d..c5f4e077 100644
 +        lcd_puts(0, 4, "mount via cryptsetup");
 +        lcd_puts(0, 7, "Press Left to return");
 +        lcd_update();
++        button_clear_queue();
 +        usb_start_monitoring();
 +        for (;;) {
 +            long btn = button_get_w_tmo(HZ / 10);
@@ -46,16 +47,19 @@ index 1dcc992d..c5f4e077 100644
 +                gui_usb_screen_run(true, button_get_data());
 +                break;
 +            }
-+            if ((btn & BUTTON_LEFT) && !(btn & BUTTON_REL))
++            if (btn == SYS_POWEROFF)
++                power_off();
++            if (!(btn & SYS_EVENT) && (btn & BUTTON_LEFT) && !(btn & BUTTON_REL))
 +                break;
 +        }
++        usb_stop_monitoring();
 +    }
 +#endif
 +
      if (!mounted)
      {
          CHART(">disk_mount_all");
-@@ -822,9 +851,6 @@ static void init(void)
+@@ -822,9 +855,6 @@ static void init(void)
      wifi_init();
  #endif
  
@@ -65,7 +69,7 @@ index 1dcc992d..c5f4e077 100644
  #if CONFIG_CHARGING
      car_adapter_mode_init();
  #endif
-@@ -845,6 +871,9 @@ static void init(void)
+@@ -845,6 +875,9 @@ static void init(void)
      CHART("<settings_apply_skins");
      settings_apply_skins();
      CHART(">settings_apply_skins");
@@ -178,12 +182,26 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_FLASH_STORAGE
  #define HAVE_FAT16SUPPORT
  #define HAVE_SEMAPHORE_OBJECTS
+diff --git a/firmware/export/usb.h b/firmware/export/usb.h
+index de48c890..5e17ff32 100644
+--- a/firmware/export/usb.h
++++ b/firmware/export/usb.h
+@@ -190,6 +190,9 @@ void usb_attach(void);
+ /* enable usb detection monitoring; before this function is called, all usb
+  * detection changes are ignored */
+ void usb_start_monitoring(void) INIT_ATTR;
++#ifdef HAVE_YP3_LUKS2
++void usb_stop_monitoring(void) INIT_ATTR;
++#endif
+ void usb_close(void);
+ /* acknowledge usb connection, typically with SYS_USB_CONNECTED_ACK */
+ void usb_acknowledge(long id, intptr_t seqnum);
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..323f58d7
+index 00000000..e7235e17
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1588 @@
+@@ -0,0 +1,1589 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -1761,6 +1779,7 @@ index 00000000..323f58d7
 +
 +enum yp3_luks_boot_rc yp3_luks_boot(void)
 +{
++    luks_locked = false;
 +    if (yp3_sd_raw_read(0u, 1u, pluginbuf) != 0)
 +        return YP3_LUKS_BOOT_OK;
 +
@@ -7021,7 +7040,7 @@ index 1ecc5844..f6066999 100644
                          (unsigned long)REG(SD_STATUS));
  #endif
 diff --git a/firmware/usb.c b/firmware/usb.c
-index b5b55651..bca68c97 100644
+index b5b55651..673971ef 100644
 --- a/firmware/usb.c
 +++ b/firmware/usb.c
 @@ -268,6 +268,10 @@ static inline void usb_configure_drivers(int for_state)
@@ -7053,3 +7072,50 @@ index b5b55651..bca68c97 100644
          /* Entered exclusive mode */
          rc = disk_mount_all();
          if(rc <= 0) /* no partition */
+@@ -486,6 +498,11 @@ static void NORETURN_ATTR usb_thread(void)
+             if(button_status() & ~USBPOWER_BTN_IGNORE) {
+                 usb_power_only = !usb_power_only;
+             }
++#ifdef HAVE_YP3_LUKS2
++            /* Boot raw USB mode enters via Hold Up; never flip to charge-only. */
++            if (yp3_luks_is_locked())
++                usb_power_only = false;
++#endif
+ #endif
+ 
+ #ifndef USB_DETECT_BY_REQUEST
+@@ -664,10 +681,11 @@ void usb_firewire_connect_event(void)
+ 
+ #else /* !USB_STATUS_BY_EVENT */
+ 
++static int usb_countdown = -1;
++static int last_usb_status = USB_EXTRACTED;
++
+ static void usb_tick(void)
+ {
+-    static int usb_countdown = -1;
+-    static int last_usb_status = USB_EXTRACTED;
+ #ifdef USB_FIREWIRE_HANDLING
+     static int firewire_countdown = -1;
+     static int last_firewire_status = false;
+@@ -730,6 +748,20 @@ void usb_start_monitoring(void)
+ {
+     usb_monitor_enabled = true;
+ }
++#ifdef HAVE_YP3_LUKS2
++void usb_stop_monitoring(void)
++{
++    int oldstatus = disable_irq_save();
++    usb_monitor_enabled = false;
++    usb_countdown = -1;
++    last_usb_status = USB_EXTRACTED;
++    restore_irq(oldstatus);
++
++    queue_post(&usb_queue, USB_EXTRACTED, 0);
++    for (int i = 0; i < 100 && (!queue_empty(&usb_queue) || usb_state != USB_EXTRACTED); i++)
++        sleep(1);
++}
++#endif
+ #endif /* USB_STATUS_BY_EVENT */
+ 
+ void usb_acknowledge(long id, intptr_t seqnum)
