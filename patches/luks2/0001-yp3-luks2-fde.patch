@@ -74,10 +74,10 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..b93d7f76
+index 00000000..7f0db686
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1565 @@
+@@ -0,0 +1,1584 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -97,6 +97,7 @@ index 00000000..b93d7f76
 +#include "button-target.h"
 +#include "lcd.h"
 +#include "backlight.h"
++#include "power.h"
 +#include "powermgmt.h"
 +#include "core_alloc.h"
 +#include "sdmmc.h"
@@ -672,8 +673,10 @@ index 00000000..b93d7f76
 +
 +    for (;;) {
 +        long ev = button_get(true);
-+        if (ev == SYS_POWEROFF)
-+            sys_poweroff();
++        if (ev == SYS_POWEROFF) {
++            luks2_memzero(history, sizeof(history));
++            power_off();
++        }
 +        if (ev & (BUTTON_REL | BUTTON_REPEAT | SYS_EVENT))
 +            continue;
 +
@@ -859,6 +862,9 @@ index 00000000..b93d7f76
 +            const char *hlbl = "";
 +            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
 +            if (hpct > 0u) {
++                if (allow_usb && plen == 0u && n_chosen == 0u &&
++                    br.active == BUTTON_DOWN)
++                    hlbl = "Power off...";
 +                lcd_puts(0, 15, hlbl);
 +                draw_progress_bar(132, hpct);
 +            } else if (pick_mode) {
@@ -874,7 +880,10 @@ index 00000000..b93d7f76
 +                    lcd_puts(0, 15, "C:Accept  Hold C:Go");
 +                else
 +                    lcd_puts(0, 15, "C:Scroll  Hold C:Go");
-+                lcd_puts(0, 16, "Hold L:Back D:Clear");
++                if (allow_usb && plen == 0u && n_chosen == 0u)
++                    lcd_puts(0, 16, "Hold D:Power off");
++                else
++                    lcd_puts(0, 16, "Hold L:Back D:Clear");
 +                lcd_puts(0, 17, allow_usb ? "~=fuzzy Hold U:USB"
 +                                          : "~=fuzzy Hold U:Mask");
 +                lcd_puts(0, 18, "U:AE R:FL D:MR L:SZ");
@@ -997,11 +1006,17 @@ index 00000000..b93d7f76
 +                            exact_cnt = LUKS2_WORDLIST_COUNT;
 +                            cursor = 0u;
 +                            search_dirty = false;
-+                        } else {
++                        } else if (n_chosen > 0u) {
 +                            n_chosen = 0u;
 +                            chosen_line[0] = '\0';
 +                            chosen_line_len = 0u;
 +                            marquee_ofs = 0u;
++                        } else if (allow_usb) {
++                            luks2_memzero(chosen, sizeof(chosen));
++                            luks2_memzero(chosen_line, sizeof(chosen_line));
++                            luks_display_keep_awake(false);
++                            button_set_power_hold(true);
++                            power_off();
 +                        }
 +                    } else if (ev == UI_HOLD_U) {
 +                        if (allow_usb) {
@@ -1550,10 +1565,14 @@ index 00000000..b93d7f76
 +        lcd_puts(0, 5, "Use AES-128-XTS 512B");
 +        lcd_puts(0, 6, "Argon2id <=256K p=1");
 +        lcd_puts(0, 9, "Press U for USB Raw");
++        lcd_puts(0, 11, "Hold C to Power off");
 +        lcd_update();
 +        button_clear_queue();
++        button_set_power_hold(true);
 +        for (;;) {
 +            long ev = button_get(true);
++            if (ev == SYS_POWEROFF)
++                power_off();
 +            if (ev == (BUTTON_UP | BUTTON_REL)) {
 +                luks_display_keep_awake(false);
 +                return YP3_LUKS_BOOT_USB;
