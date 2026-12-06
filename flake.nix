@@ -53,7 +53,10 @@
       perSystem =
         { pkgs, ... }:
         let
-          basePatches = [ ./patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch ];
+          basePatches = [
+            ./patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch
+            ./patches/volume/0001-yp3-enable-perceptual-volume-25-steps.patch
+          ];
           mkVariant =
             args:
             import ./nix/lib/mk-rockbox-yp3-variant.nix (

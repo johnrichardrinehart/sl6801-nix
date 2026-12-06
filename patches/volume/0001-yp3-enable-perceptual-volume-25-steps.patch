@@ -1,0 +1,68 @@
+diff -ruN a/apps/gui/skin_engine/skin_tokens.c b/apps/gui/skin_engine/skin_tokens.c
+--- a/apps/gui/skin_engine/skin_tokens.c	2026-12-06 08:55:40.402354448 -0500
++++ b/apps/gui/skin_engine/skin_tokens.c	2026-12-06 08:55:40.472337766 -0500
+@@ -1403,14 +1403,27 @@
+             if (intval)
+             {
+                 int minvol = sound_min(SOUND_VOLUME);
++                int maxvol = sound_max(SOUND_VOLUME);
+                 if (limit == TOKEN_VALUE_ONLY)
+                 {
+                     numeric_ret = global_status.volume;
+                 }
+-                else if (global_status.volume == minvol)
++                else if (global_status.volume <= minvol)
+                 {
+                     numeric_ret = 1;
+                 }
++#ifdef HAVE_PERCEPTUAL_VOLUME
++                else if (global_settings.volume_adjust_mode == VOLUME_ADJUST_PERCEPTUAL &&
++                         maxvol <= 0 && limit > 1)
++                {
++                    numeric_ret = to_normalized_volume(global_status.volume, minvol, maxvol,
++                                                       limit - 1) + 1;
++                    if (numeric_ret < 1)
++                        numeric_ret = 1;
++                    else if (numeric_ret > limit)
++                        numeric_ret = limit;
++                }
++#endif
+                 else if (global_status.volume == 0)
+                 {
+                     numeric_ret = limit - 1;
+diff -ruN a/apps/settings_list.c b/apps/settings_list.c
+--- a/apps/settings_list.c	2026-12-06 08:55:40.403253107 -0500
++++ b/apps/settings_list.c	2026-12-06 08:55:40.472087319 -0500
+@@ -1415,11 +1415,19 @@
+                 NULL, NULL, NULL),
+ #ifdef HAVE_PERCEPTUAL_VOLUME
+     CHOICE_SETTING(0, volume_adjust_mode, LANG_VOLUME_ADJUST_MODE,
++#ifdef YP3_SL6801
++                   VOLUME_ADJUST_PERCEPTUAL, "volume adjustment mode",
++#else
+                    VOLUME_ADJUST_DIRECT, "volume adjustment mode",
++#endif
+                    "direct,perceptual", NULL, 2,
+                    ID2P(LANG_DIRECT), ID2P(LANG_PERCEPTUAL)),
+     INT_SETTING_NOWRAP(0, volume_adjust_norm_steps, LANG_VOLUME_ADJUST_NORM_STEPS,
++#ifdef YP3_SL6801
++                       25, "perceptual volume step count", UNIT_INT,
++#else
+                        50, "perceptual volume step count", UNIT_INT,
++#endif
+                        MIN_NORM_VOLUME_STEPS, MAX_NORM_VOLUME_STEPS, 5,
+                        NULL, NULL, NULL),
+ #endif
+diff -ruN a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
+--- a/firmware/export/config/yp3.h	2026-12-06 08:55:40.404152448 -0500
++++ b/firmware/export/config/yp3.h	2026-12-06 08:55:40.471759312 -0500
+@@ -78,6 +78,9 @@
+ #endif
+ #define HAVE_YP3_CODEC
+ #define HAVE_SW_VOLUME_CONTROL
++#ifndef BOOTLOADER
++#define HAVE_PERCEPTUAL_VOLUME
++#endif
+ /* Software-volume chunks match the 256-sample mixer frame (saves 6 KiB). */
+ #define PCM_PLAY_DBL_BUF_SAMPLES 256
+ /* Amplifier on GPIO1.30; no headphone detect. */
