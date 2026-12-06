@@ -198,10 +198,10 @@ index de48c890..5e17ff32 100644
  void usb_acknowledge(long id, intptr_t seqnum);
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..e7235e17
+index 00000000..df584d8c
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1589 @@
+@@ -0,0 +1,1595 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -825,7 +825,7 @@ index 00000000..e7235e17
 +/* ------------------------------------------------------------------ */
 +/* Bit-Parallel Fuzzy 4-Bucket Trie Word Picker + Marquee              */
 +
-+#define MAX_MATCHES_CACHE 24u
++#define MAX_MATCHES_CACHE 48u
 +#define VISIBLE_MATCHES    6u
 +#define MAX_PASS_BYTES    96u
 +#define MAX_PASS_WORDS    10u
@@ -966,7 +966,7 @@ index 00000000..e7235e17
 +                    const char *w = luks2_word_get(m->word_id);
 +                    bool sel = (win_start + r == cursor);
 +                    char lead = sel ? (pick_mode ? '>' : '*') : ' ';
-+                    const char *fz = (m->score >= 2u) ? "~" : "";
++                    const char *fz = (m->score >= LUKS2_SCORE_BOUNDARY_MIN) ? "~" : "";
 +                    lcd_putsf(0, 6 + (int)r, "%c %s%s", lead, fz, w);
 +                }
 +            } else if (plen > 0u) {
@@ -998,9 +998,13 @@ index 00000000..e7235e17
 +                lcd_puts(0, 17, "L:Back to typing");
 +                lcd_puts(0, 18, "~ = fuzzy match");
 +            } else {
++                bool auto_accept = (plen > 0u && n_matches >= 1u) &&
++                    (n_matches == 1u ||
++                     (exact_cnt == 1u &&
++                      matches[1].score >= LUKS2_SCORE_FUZZY_FULL));
 +                if (msg[0] != '\0' && n_matches > 0u)
 +                    lcd_puts(0, 15, msg);
-+                else if (exact_cnt == 1u && plen > 0u)
++                else if (auto_accept)
 +                    lcd_puts(0, 15, "C:Accept  Hold C:Go");
 +                else
 +                    lcd_puts(0, 15, "C:Scroll  Hold C:Go");
@@ -1077,7 +1081,9 @@ index 00000000..e7235e17
 +                        }
 +                        if (plen == 0u) {
 +                            snprintf(msg, sizeof(msg), "Tap U/R/D/L or Hold C");
-+                        } else if (exact_cnt == 1u && n_matches >= 1u &&
++                        } else if ((n_matches == 1u ||
++                                    (exact_cnt == 1u && n_matches >= 1u &&
++                                     matches[1].score >= LUKS2_SCORE_FUZZY_FULL)) &&
 +                                   n_chosen < MAX_PASS_WORDS) {
 +                            chosen[n_chosen++] = matches[0].word_id;
 +                            int fl = luks2_words_format_hyphen(chosen, n_chosen,
@@ -5140,10 +5146,10 @@ index 00000000..55b68be9
 +#endif /* YP3_LUKS2_FORMAT_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_words.c b/firmware/target/arm/sl6801/yp3/luks2_words.c
 new file mode 100644
-index 00000000..6f967906
+index 00000000..e3bf6c20
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_words.c
-@@ -0,0 +1,1585 @@
+@@ -0,0 +1,1655 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * BIP-39 English wordlist (2048 words, SHA-256 verified) + bit-parallel
@@ -6555,12 +6561,42 @@ index 00000000..6f967906
 +    *count = new_count;
 +}
 +
++static const uint8_t pad_core_lo[4] = { 0u, 5u, 12u, 18u };  /* A, F, M, S */
++static const uint8_t pad_core_hi[4] = { 4u, 11u, 17u, 25u }; /* E, L, R, Z */
++
++/* Return 0 if ch is in pad's core range, 1..2 if within +-2 letters of the
++ * pad's boundary, or 0xff if outside the soft-overlap margin. */
++static inline uint8_t char_pad_penalty(char ch, uint8_t pad)
++{
++    if (ch < 'a' || ch > 'z')
++        return 0xffu;
++    uint8_t idx = (uint8_t)(ch - 'a');
++    uint8_t p = pad & 3u;
++    uint8_t lo = pad_core_lo[p];
++    uint8_t hi = pad_core_hi[p];
++    if (idx >= lo && idx <= hi)
++        return 0u;
++    uint8_t dist = (idx < lo) ? (uint8_t)(lo - idx) : (uint8_t)(idx - hi);
++    return (dist <= 2u) ? dist : 0xffu;
++}
++
++static inline void seen_set(uint8_t seen[LUKS2_WORDLIST_COUNT / 8u], uint16_t id)
++{
++    seen[id >> 3] |= (uint8_t)(1u << (id & 7u));
++}
++
++static inline bool seen_get(const uint8_t seen[LUKS2_WORDLIST_COUNT / 8u], uint16_t id)
++{
++    return (seen[id >> 3] & (uint8_t)(1u << (id & 7u))) != 0u;
++}
++
 +size_t luks2_words_search(const uint8_t *buckets, size_t bucket_len,
 +                          struct luks2_word_match *out, size_t max_out,
 +                          uint16_t *total_exact)
 +{
 +    size_t count = 0u;
 +    uint16_t exact_cnt = 0u;
++    uint8_t seen[LUKS2_WORDLIST_COUNT / 8u];
 +
 +    if (bucket_len == 0u || bucket_len > LUKS2_WORD_MAX_LEN + 1u) {
 +        if (total_exact)
@@ -6568,7 +6604,9 @@ index 00000000..6f967906
 +        return 0u;
 +    }
 +
-+    /* Pass 1: blazing-fast exact 2-bit bitmask trie scan */
++    memset(seen, 0, sizeof(seen));
++
++    /* Pass 1: exact 2-bit bitmask trie scan on core ranges */
 +    if (bucket_len <= LUKS2_WORD_MAX_LEN) {
 +        uint16_t pat = pack_buckets(buckets, bucket_len);
 +        uint16_t mask = mask_for_len(bucket_len);
@@ -6576,9 +6614,11 @@ index 00000000..6f967906
 +            uint8_t wl = bip39_len[id];
 +            if (wl >= bucket_len && ((bip39_code[id] ^ pat) & mask) == 0u) {
 +                exact_cnt++;
++                seen_set(seen, id);
 +                struct luks2_word_match m = {
 +                    .word_id = id,
-+                    .score = (wl == bucket_len) ? 0u : 1u,
++                    .score = (wl == bucket_len) ? LUKS2_SCORE_EXACT_FULL
++                                                : LUKS2_SCORE_EXACT_PREFIX,
 +                    .wlen = wl
 +                };
 +                insert_sorted(out, &count, max_out, m);
@@ -6587,9 +6627,47 @@ index 00000000..6f967906
 +    }
 +
 +    /*
-+     * Pass 2: bit-parallel 1-edit Damerau-Levenshtein fuzzy scan (substitution,
++     * Pass 2: graded +-2 soft-boundary overlap scan. Forgives any number of
++     * boundary slips in the same word (e.g. E/F, L/M, R/S and +-2 neighbors)
++     * and ranks matches by total boundary distance behind core matches.
++     */
++    if (bucket_len <= LUKS2_WORD_MAX_LEN) {
++        for (uint16_t id = 0u; id < LUKS2_WORDLIST_COUNT; id++) {
++            if (seen_get(seen, id))
++                continue;
++            uint8_t wl = bip39_len[id];
++            if (wl < bucket_len)
++                continue;
++            const char *w = &bip39_blob[bip39_off[id]];
++            uint16_t cost = 0u;
++            bool ok = true;
++            for (size_t i = 0u; i < bucket_len; i++) {
++                uint8_t p = char_pad_penalty(w[i], buckets[i]);
++                if (p == 0xffu) {
++                    ok = false;
++                    break;
++                }
++                cost = (uint16_t)(cost + p);
++            }
++            if (ok && cost > 0u) {
++                seen_set(seen, id);
++                uint8_t tier = (cost > 7u) ? 6u : (uint8_t)(cost - 1u);
++                uint8_t sc = (uint8_t)(LUKS2_SCORE_BOUNDARY_MIN + tier * 2u +
++                                       ((wl == bucket_len) ? 0u : 1u));
++                struct luks2_word_match m = {
++                    .word_id = id,
++                    .score = sc,
++                    .wlen = wl
++                };
++                insert_sorted(out, &count, max_out, m);
++            }
++        }
++    }
++
++    /*
++     * Pass 3: bit-parallel 1-edit Damerau-Levenshtein fuzzy scan (substitution,
 +     * adjacent transposition, extra tap / insertion, skipped tap / deletion).
-+     * Skipped when >= 6 exact matches already fill the visible screen!
++     * Skipped when >= 6 exact core matches already fill the visible screen.
 +     */
 +    if (bucket_len >= 3u && exact_cnt < 6u) {
 +        uint16_t pat = (bucket_len <= 8u) ? pack_buckets(buckets, bucket_len) : 0u;
@@ -6626,13 +6704,10 @@ index 00000000..6f967906
 +        }
 +
 +        for (uint16_t id = 0u; id < LUKS2_WORDLIST_COUNT; id++) {
++            if (seen_get(seen, id))
++                continue;
 +            uint8_t wl = bip39_len[id];
 +            uint16_t code = bip39_code[id];
-+
-+            /* Skip exact matches already added in Pass 1 */
-+            if (bucket_len <= LUKS2_WORD_MAX_LEN &&
-+                wl >= bucket_len && ((code ^ pat) & mask) == 0u)
-+                continue;
 +
 +            bool fuzzy = false;
 +
@@ -6675,7 +6750,8 @@ index 00000000..6f967906
 +            if (fuzzy) {
 +                struct luks2_word_match m = {
 +                    .word_id = id,
-+                    .score = (wl == bucket_len) ? 2u : 3u,
++                    .score = (wl == bucket_len) ? LUKS2_SCORE_FUZZY_FULL
++                                                : LUKS2_SCORE_FUZZY_PREFIX,
 +                    .wlen = wl
 +                };
 +                insert_sorted(out, &count, max_out, m);
@@ -6731,10 +6807,10 @@ index 00000000..6f967906
 +}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_words.h b/firmware/target/arm/sl6801/yp3/luks2_words.h
 new file mode 100644
-index 00000000..fea8ee63
+index 00000000..cc616be1
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_words.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,83 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * BIP-39 (2048-word) English wordlist, 4-bucket trie prefix matcher with
@@ -6767,9 +6843,22 @@ index 00000000..fea8ee63
 +    LUKS2_BUCKET_LEFT  = 3  /* S-Z */
 +};
 +
++/* Match score tiers (lower is better):
++ *   0:     exact core full word
++ *   1:     exact core prefix
++ *   2..15: graded +-2 boundary-overlap match (even=full, odd=prefix)
++ *   16:    1-edit Damerau-Levenshtein fuzzy full word
++ *   17:    1-edit Damerau-Levenshtein fuzzy prefix
++ */
++#define LUKS2_SCORE_EXACT_FULL   0u
++#define LUKS2_SCORE_EXACT_PREFIX 1u
++#define LUKS2_SCORE_BOUNDARY_MIN 2u
++#define LUKS2_SCORE_FUZZY_FULL   16u
++#define LUKS2_SCORE_FUZZY_PREFIX 17u
++
 +struct luks2_word_match {
 +    uint16_t word_id;
-+    uint8_t score;  /* 0=exact full, 1=exact prefix, 2=fuzzy full, 3=fuzzy prefix */
++    uint8_t score;
 +    uint8_t wlen;
 +};
 +

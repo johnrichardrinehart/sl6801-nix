@@ -526,7 +526,7 @@ static void test_bip39_fuzzy_trie_and_shuffle(void)
     assert_hex_eq("bip39-wordlist-sha256", digest,
         "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda", 32u);
 
-    struct luks2_word_match matches[32];
+    struct luks2_word_match matches[48];
     uint16_t exact_cnt = 0;
     uint8_t b[16];
     size_t bl = 0;
@@ -534,9 +534,10 @@ static void test_bip39_fuzzy_trie_and_shuffle(void)
 
     /* 1. Exact full word match for "velvet" ranks score 0 */
     word_to_buckets("velvet", b, &bl);
-    size_t nm = luks2_words_search(b, bl, matches, 32u, &exact_cnt);
+    size_t nm = luks2_words_search(b, bl, matches, 48u, &exact_cnt);
     assert(exact_cnt >= 1u && nm >= 1u);
-    assert(matches_contain(matches, nm, "velvet", &score) && score == 0u);
+    assert(matches_contain(matches, nm, "velvet", &score) &&
+           score == LUKS2_SCORE_EXACT_FULL);
 
     /* 2. Adjacent transposition ("vlevet": swap buckets 1 and 2) -> fuzzy match! */
     uint8_t swapped[6];
@@ -544,25 +545,70 @@ static void test_bip39_fuzzy_trie_and_shuffle(void)
     uint8_t tmp = swapped[1];
     swapped[1] = swapped[2];
     swapped[2] = tmp;
-    nm = luks2_words_search(swapped, 6u, matches, 32u, &exact_cnt);
-    assert(matches_contain(matches, nm, "velvet", &score) && score == 2u);
+    nm = luks2_words_search(swapped, 6u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "velvet", &score) &&
+           score == LUKS2_SCORE_FUZZY_FULL);
 
     /* 3. Single wrong-bucket substitution typo on "velvet" -> fuzzy match! */
     uint8_t typo[6];
     memcpy(typo, b, 6u);
     typo[3] = (uint8_t)((typo[3] + 1u) & 3u);
-    nm = luks2_words_search(typo, 6u, matches, 32u, &exact_cnt);
-    assert(matches_contain(matches, nm, "velvet", &score) && score == 2u);
+    nm = luks2_words_search(typo, 6u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "velvet", &score) &&
+           score == LUKS2_SCORE_FUZZY_FULL);
 
     /* 4. Extra accidental tap (insertion) on "velvet" -> fuzzy match! */
     uint8_t extra[7] = { b[0], b[1], b[2], b[2], b[3], b[4], b[5] };
-    nm = luks2_words_search(extra, 7u, matches, 32u, &exact_cnt);
-    assert(matches_contain(matches, nm, "velvet", &score) && score >= 2u);
+    nm = luks2_words_search(extra, 7u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "velvet", &score) &&
+           score >= LUKS2_SCORE_FUZZY_FULL);
 
     /* 5. Skipped letter (deletion) on "velvet" -> fuzzy match! */
     uint8_t skipped[5] = { b[0], b[1], b[3], b[4], b[5] };
-    nm = luks2_words_search(skipped, 5u, matches, 32u, &exact_cnt);
-    assert(matches_contain(matches, nm, "velvet", &score) && score >= 2u);
+    nm = luks2_words_search(skipped, 5u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "velvet", &score) &&
+           score >= LUKS2_SCORE_FUZZY_FULL);
+
+    /* 5b. Graded +-2 soft-boundary overlap: multi-boundary slips in one word!
+     * "forest" core is R(f) D(o) D(r) U(e) L(s) L(t).
+     * Slip f->U (+1), r->L (+1), e->R (+1), s->D (+1), t->D (+2) = cost 6! */
+    const uint8_t forest_slipped[6] = {
+        LUKS2_BUCKET_UP, LUKS2_BUCKET_DOWN, LUKS2_BUCKET_LEFT,
+        LUKS2_BUCKET_RIGHT, LUKS2_BUCKET_DOWN, LUKS2_BUCKET_DOWN
+    };
+    nm = luks2_words_search(forest_slipped, 6u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "forest", &score) &&
+           score >= LUKS2_SCORE_BOUNDARY_MIN &&
+           score < LUKS2_SCORE_FUZZY_FULL);
+
+    /* 5c. Single +-1 boundary slip ("forest" with f->U) ranks cost-1 (score 2),
+     * strictly ahead of fuzzy fallbacks, with zero duplicate word IDs. */
+    const uint8_t forest_slip1[6] = {
+        LUKS2_BUCKET_UP, LUKS2_BUCKET_DOWN, LUKS2_BUCKET_DOWN,
+        LUKS2_BUCKET_UP, LUKS2_BUCKET_LEFT, LUKS2_BUCKET_LEFT
+    };
+    nm = luks2_words_search(forest_slip1, 6u, matches, 48u, &exact_cnt);
+    assert(matches_contain(matches, nm, "forest", &score) &&
+           score == LUKS2_SCORE_BOUNDARY_MIN);
+    for (size_t i = 0u; i < nm; i++) {
+        if (i > 0u)
+            assert(matches[i].score >= matches[i - 1u].score);
+        for (size_t j = i + 1u; j < nm; j++)
+            assert(matches[i].word_id != matches[j].word_id);
+    }
+
+    /* 5d. Verify boundary-overlap matches still surface when exact_cnt >= 6
+     * (4-tap "fore" slipped to U-D-D-U has 17 exact core matches; all-slipped
+     * U-D-L-R has 6 exact core matches). */
+    nm = luks2_words_search(forest_slip1, 4u, matches, 48u, &exact_cnt);
+    assert(exact_cnt >= 6u);
+    assert(matches_contain(matches, nm, "forest", &score) &&
+           score == LUKS2_SCORE_BOUNDARY_MIN + 1u);
+    nm = luks2_words_search(forest_slipped, 4u, matches, 48u, &exact_cnt);
+    assert(exact_cnt >= 6u);
+    assert(matches_contain(matches, nm, "forest", &score) &&
+           score >= LUKS2_SCORE_BOUNDARY_MIN &&
+           score < LUKS2_SCORE_FUZZY_FULL);
 
     /* 6. Tap-to-shuffle 7-word (77-bit) hyphen-separated generation */
     uint8_t seed[64];
