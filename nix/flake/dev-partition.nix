@@ -85,6 +85,12 @@
           luks2Patch = ../../patches/luks2/0001-yp3-luks2-fde.patch;
           testSrc = ../../tests/luks2/test_luks2.c;
         };
+
+        rockbox-config-tests = import ../checks/rockbox-config-tests.nix {
+          inherit pkgs;
+          rockboxConfigLib = import ../lib/rockbox-config.nix { inherit (pkgs) lib; };
+          builtFirmware = self'.packages.rockbox-yp3-bt-obex;
+        };
       };
 
       devShells.default = pkgs.mkShell {

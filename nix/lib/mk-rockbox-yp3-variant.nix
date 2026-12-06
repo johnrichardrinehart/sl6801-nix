@@ -8,11 +8,17 @@
   enableDevLog ? false,
   extraDefines ? [ ],
   patches ? [ ],
+  rockboxConfig ? null,
   version ? "sl6801-${variantName}",
 }:
 
 let
   inherit (pkgs) lib stdenv;
+
+  rockboxConfigLib = import ./rockbox-config.nix { inherit lib; };
+
+  generatedConfigFile =
+    if rockboxConfig == null then null else rockboxConfigLib.mkRockboxConfigFile pkgs rockboxConfig;
 
   allDefines =
     lib.optionals (!simulator && enableRecoveryWatchdog) [ "-DYP3_RECOVERY_WATCHDOG" ]
@@ -87,6 +93,9 @@ stdenv.mkDerivation {
           make /build/b/lang_enum.h || true
           make -j"$NIX_BUILD_CORES"
           make NODEPS=1 install
+          ${lib.optionalString (generatedConfigFile != null) ''
+            install -Dm644 ${generatedConfigFile} /build/b/simdisk/.rockbox/config.cfg
+          ''}
         ''
       else
         ''
@@ -118,6 +127,9 @@ stdenv.mkDerivation {
             tar -xf /build/b/rockbox-full.tar -C /build/card --skip-old-files \
               --exclude='*.rock' --exclude='*.ovl' .rockbox/rocks || true
           fi
+          ${lib.optionalString (generatedConfigFile != null) ''
+            install -Dm644 ${generatedConfigFile} /build/card/.rockbox/config.cfg
+          ''}
 
           python3 ${rockslopSrc}/packaging/mkpkg.py yp3 \
             --fast \

@@ -18,8 +18,34 @@ nix run   .#rockbox-yp3-sim           # native Linux SDL simulator (128x160)
 nix build .#rockbox-yp3-bt-obex       # release firmware with Bluetooth OBEX Object Push file transfer
 nix build .#rockbox-yp3-bt-obex-dev   # development firmware with Bluetooth OBEX and dev log
 nix run   .#rockbox-yp3-bt-obex-sim   # native Linux SDL simulator with Bluetooth OBEX enabled
+nix build .#rockbox-yp3-config        # typed Rockbox config.cfg built from flake.lib.rockboxModules.yp3Defaults
 nix build .#smtlink-dump              # USB flash dumper and flasher (301a:2800 / 301a:2801)
 nix build .#fwhelper                  # flash image scanner and dump2fw converter
+```
+
+## Typed Rockbox configuration
+
+All 206 non-resume YP3 Rockbox settings are exposed as a typed Nix module system (`lib.evalModules`) under `flake.lib`:
+
+- `flake.lib.rockboxConfigType` (`lib.types.submoduleWith`) embeds Rockbox settings as a typed option in any NixOS, Home Manager, or custom `evalModules` configuration.
+- `flake.lib.evalRockboxConfig` evaluates one or more modules and outputs `config.renderedConfig` and `config.settingsMap`.
+- `flake.lib.mkRockboxConfigFile` writes the evaluated `config.cfg` derivation.
+- `flake.lib.rockboxModules.yp3Defaults` sets numeric battery and volume displays, 25-step perceptual volume, and the `cabbiev2` theme with `lib.mkDefault`.
+
+Pass `rockboxConfig` to `flake.lib.mkRockboxYp3Variant` to bundle a custom `/.rockbox/config.cfg` into `card/.rockbox` and the release package:
+
+```nix
+mkRockboxYp3Variant {
+  inherit pkgs rockboxSrc rockslopSrc;
+  variantName = "custom";
+  rockboxConfig = [
+    sl6801-nix.lib.rockboxModules.yp3Defaults
+    {
+      display.brightness = 5;
+      bluetooth.enable = true;
+    }
+  ];
+}
 ```
 
 ## Development workflow

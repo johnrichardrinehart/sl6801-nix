@@ -46,13 +46,34 @@
         module = import ./nix/flake/dev-partition.nix;
       };
 
-      flake.lib = {
-        mkRockboxYp3Variant = import ./nix/lib/mk-rockbox-yp3-variant.nix;
-      };
+      flake =
+        let
+          rockboxConfigLib = import ./nix/lib/rockbox-config.nix {
+            lib = inputs.nixpkgs.lib;
+          };
+        in
+        {
+          lib = {
+            mkRockboxYp3Variant = import ./nix/lib/mk-rockbox-yp3-variant.nix;
+            inherit (rockboxConfigLib)
+              rockboxConfigModule
+              rockboxConfigType
+              evalRockboxConfig
+              mkRockboxConfigFile
+              ;
+            rockboxModules = {
+              default = rockboxConfigLib.rockboxConfigModule;
+              yp3Defaults = rockboxConfigLib.yp3DefaultsModule;
+            };
+          };
+        };
 
       perSystem =
         { pkgs, ... }:
         let
+          rockboxConfigLib = import ./nix/lib/rockbox-config.nix {
+            inherit (pkgs) lib;
+          };
           basePatches = [
             ./patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch
             ./patches/volume/0001-yp3-enable-perceptual-volume-25-steps.patch
@@ -67,6 +88,7 @@
                 inherit pkgs;
                 rockboxSrc = inputs.rockbox-yp3;
                 rockslopSrc = inputs.rockslop;
+                rockboxConfig = [ rockboxConfigLib.yp3DefaultsModule ];
               }
               // args
               // {
@@ -83,6 +105,10 @@
             fwhelper = pkgs.callPackage ./nix/packages/fwhelper.nix {
               src = inputs.smartlink-flash;
             };
+
+            rockbox-yp3-config = rockboxConfigLib.mkRockboxConfigFile pkgs [
+              rockboxConfigLib.yp3DefaultsModule
+            ];
 
             rockbox-yp3-firmware = mkVariant {
               variantName = "release";
