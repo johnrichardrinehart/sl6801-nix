@@ -1,8 +1,22 @@
 diff --git a/apps/main.c b/apps/main.c
-index 1dcc992d..b4e151b9 100644
+index 1dcc992d..c5f4e077 100644
 --- a/apps/main.c
 +++ b/apps/main.c
-@@ -507,6 +507,9 @@ static void init(void)
+@@ -409,8 +409,12 @@ static void init_tagcache(void)
+                                 tagcache_get_max_commit_step());
+             }
+             clear = true;
++            sleep(HZ/4);
++        }
++        else
++        {
++            sleep(1);
+         }
+-        sleep(HZ/4);
+     }
+     tagtree_init();
+ 
+@@ -507,6 +511,9 @@ static void init(void)
  
  #else /* ! (CONFIG_PLATFORM & PLATFORM_HOSTED) */
  
@@ -12,7 +26,7 @@ index 1dcc992d..b4e151b9 100644
  #include "errno.h"
  
  static void init(void) INIT_ATTR;
-@@ -674,6 +677,28 @@ static void init(void)
+@@ -674,6 +681,28 @@ static void init(void)
      }
  #endif
  
@@ -41,6 +55,26 @@ index 1dcc992d..b4e151b9 100644
      if (!mounted)
      {
          CHART(">disk_mount_all");
+@@ -822,9 +851,6 @@ static void init(void)
+     wifi_init();
+ #endif
+ 
+-    /* runtime database has to be initialized after audio_init() */
+-    cpu_boost(false);
+-
+ #if CONFIG_CHARGING
+     car_adapter_mode_init();
+ #endif
+@@ -845,6 +871,9 @@ static void init(void)
+     CHART("<settings_apply_skins");
+     settings_apply_skins();
+     CHART(">settings_apply_skins");
++
++    /* Drop boot boost after skins finish loading */
++    cpu_boost(false);
+ }
+ 
+ #ifdef CPU_PP
 diff --git a/firmware/SOURCES b/firmware/SOURCES
 index 785b2ace..4680678e 100644
 --- a/firmware/SOURCES
@@ -58,6 +92,78 @@ index 785b2ace..4680678e 100644
  target/arm/sl6801/yp3/audiohw-yp3.c
  target/arm/sl6801/yp3/pcm-yp3.c
  target/arm/sl6801/yp3/adc-yp3.c
+diff --git a/firmware/common/fat.c b/firmware/common/fat.c
+index 3953f46b..d7280bda 100644
+--- a/firmware/common/fat.c
++++ b/firmware/common/fat.c
+@@ -36,6 +36,9 @@
+ #include "panic.h"
+ #include "disk.h"
+ #include "kernel.h"
++#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
++#include "core_alloc.h"
++#endif
+ /*#define LOGF_ENABLE*/
+ #include "logf.h"
+ 
+@@ -1155,6 +1158,57 @@ static void fat_recalc_free_internal32(struct bpb *fat_bpb)
+ {
+     unsigned long free = 0;
+ 
++#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
++    /* Batch FAT32 free-cluster recount in 32-sector (16 KiB) bursts when
++     * FSInfo.freecount is unset (0xffffffff), avoiding thousands of
++     * single-sector SD + AES-XTS transfers on large cards. */
++    if (LOG_SECTOR_SIZE(fat_bpb) == 512)
++    {
++        dc_commit_all(IF_MV(fat_bpb->volume));
++        int h = core_alloc_ex(32 * 512, &buflib_ops_locked);
++        if (h > 0)
++        {
++            uint32_t *buf = core_get_data(h);
++            for (unsigned long i = 0; i < fat_bpb->fatsize; )
++            {
++                unsigned long n = fat_bpb->fatsize - i;
++                if (n > 32)
++                    n = 32;
++#ifdef HAVE_FS_SCAN_YIELD
++                yield();
++#endif
++                if (storage_read_sectors(IF_MD(fat_bpb->drive,)
++                                         fat_bpb->startsector + fat_bpb->fatrgnstart + i,
++                                         n, buf) < 0)
++                    break;
++
++                for (unsigned long s = 0; s < n; s++)
++                {
++                    uint32_t *sec = buf + s * CLUSTERS_PER_FAT_SECTOR;
++                    unsigned long base = (i + s) * CLUSTERS_PER_FAT_SECTOR;
++                    for (unsigned long j = 0; j < CLUSTERS_PER_FAT_SECTOR; j++)
++                    {
++                        unsigned long c = base + j;
++                        if (c < 2 || c > fat_bpb->dataclusters + 1)
++                            continue;
++                        if (letoh32(sec[j]) & 0x0fffffff)
++                            continue;
++                        free++;
++                        if (fat_bpb->fsinfo.nextfree == 0xffffffff)
++                            fat_bpb->fsinfo.nextfree = c;
++                    }
++                }
++                i += n;
++            }
++            core_free(h);
++            fat_bpb->fsinfo.freecount = free;
++            update_fsinfo32(fat_bpb);
++            dc_commit_all(IF_MV(fat_bpb->volume));
++            return;
++        }
++    }
++#endif
++
+     for (unsigned long i = 0; i < fat_bpb->fatsize; i++)
+     {
+ #ifdef HAVE_FS_SCAN_YIELD
 diff --git a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
 index d43aa9ed..1e1c87aa 100644
 --- a/firmware/export/config/yp3.h
@@ -1711,10 +1817,10 @@ index 00000000..887ed176
 +#endif /* YP3_LUKS2_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.c b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 new file mode 100644
-index 00000000..8a21da5f
+index 00000000..61e4db47
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
-@@ -0,0 +1,1006 @@
+@@ -0,0 +1,1094 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable cryptographic primitives for SL6801 (YP3) LUKS2 full-disk encryption.
@@ -2483,6 +2589,76 @@ index 00000000..8a21da5f
 +    return mix_col(c ^ u);
 +}
 +
++static LUKS2_IRODATA const uint32_t aes_te0[256] = {
++    0xc66363a5u, 0xf87c7c84u, 0xee777799u, 0xf67b7b8du, 0xfff2f20du, 0xd66b6bbdu, 0xde6f6fb1u, 0x91c5c554u,
++    0x60303050u, 0x02010103u, 0xce6767a9u, 0x562b2b7du, 0xe7fefe19u, 0xb5d7d762u, 0x4dababe6u, 0xec76769au,
++    0x8fcaca45u, 0x1f82829du, 0x89c9c940u, 0xfa7d7d87u, 0xeffafa15u, 0xb25959ebu, 0x8e4747c9u, 0xfbf0f00bu,
++    0x41adadecu, 0xb3d4d467u, 0x5fa2a2fdu, 0x45afafeau, 0x239c9cbfu, 0x53a4a4f7u, 0xe4727296u, 0x9bc0c05bu,
++    0x75b7b7c2u, 0xe1fdfd1cu, 0x3d9393aeu, 0x4c26266au, 0x6c36365au, 0x7e3f3f41u, 0xf5f7f702u, 0x83cccc4fu,
++    0x6834345cu, 0x51a5a5f4u, 0xd1e5e534u, 0xf9f1f108u, 0xe2717193u, 0xabd8d873u, 0x62313153u, 0x2a15153fu,
++    0x0804040cu, 0x95c7c752u, 0x46232365u, 0x9dc3c35eu, 0x30181828u, 0x379696a1u, 0x0a05050fu, 0x2f9a9ab5u,
++    0x0e070709u, 0x24121236u, 0x1b80809bu, 0xdfe2e23du, 0xcdebeb26u, 0x4e272769u, 0x7fb2b2cdu, 0xea75759fu,
++    0x1209091bu, 0x1d83839eu, 0x582c2c74u, 0x341a1a2eu, 0x361b1b2du, 0xdc6e6eb2u, 0xb45a5aeeu, 0x5ba0a0fbu,
++    0xa45252f6u, 0x763b3b4du, 0xb7d6d661u, 0x7db3b3ceu, 0x5229297bu, 0xdde3e33eu, 0x5e2f2f71u, 0x13848497u,
++    0xa65353f5u, 0xb9d1d168u, 0x00000000u, 0xc1eded2cu, 0x40202060u, 0xe3fcfc1fu, 0x79b1b1c8u, 0xb65b5bedu,
++    0xd46a6abeu, 0x8dcbcb46u, 0x67bebed9u, 0x7239394bu, 0x944a4adeu, 0x984c4cd4u, 0xb05858e8u, 0x85cfcf4au,
++    0xbbd0d06bu, 0xc5efef2au, 0x4faaaae5u, 0xedfbfb16u, 0x864343c5u, 0x9a4d4dd7u, 0x66333355u, 0x11858594u,
++    0x8a4545cfu, 0xe9f9f910u, 0x04020206u, 0xfe7f7f81u, 0xa05050f0u, 0x783c3c44u, 0x259f9fbau, 0x4ba8a8e3u,
++    0xa25151f3u, 0x5da3a3feu, 0x804040c0u, 0x058f8f8au, 0x3f9292adu, 0x219d9dbcu, 0x70383848u, 0xf1f5f504u,
++    0x63bcbcdfu, 0x77b6b6c1u, 0xafdada75u, 0x42212163u, 0x20101030u, 0xe5ffff1au, 0xfdf3f30eu, 0xbfd2d26du,
++    0x81cdcd4cu, 0x180c0c14u, 0x26131335u, 0xc3ecec2fu, 0xbe5f5fe1u, 0x359797a2u, 0x884444ccu, 0x2e171739u,
++    0x93c4c457u, 0x55a7a7f2u, 0xfc7e7e82u, 0x7a3d3d47u, 0xc86464acu, 0xba5d5de7u, 0x3219192bu, 0xe6737395u,
++    0xc06060a0u, 0x19818198u, 0x9e4f4fd1u, 0xa3dcdc7fu, 0x44222266u, 0x542a2a7eu, 0x3b9090abu, 0x0b888883u,
++    0x8c4646cau, 0xc7eeee29u, 0x6bb8b8d3u, 0x2814143cu, 0xa7dede79u, 0xbc5e5ee2u, 0x160b0b1du, 0xaddbdb76u,
++    0xdbe0e03bu, 0x64323256u, 0x743a3a4eu, 0x140a0a1eu, 0x924949dbu, 0x0c06060au, 0x4824246cu, 0xb85c5ce4u,
++    0x9fc2c25du, 0xbdd3d36eu, 0x43acacefu, 0xc46262a6u, 0x399191a8u, 0x319595a4u, 0xd3e4e437u, 0xf279798bu,
++    0xd5e7e732u, 0x8bc8c843u, 0x6e373759u, 0xda6d6db7u, 0x018d8d8cu, 0xb1d5d564u, 0x9c4e4ed2u, 0x49a9a9e0u,
++    0xd86c6cb4u, 0xac5656fau, 0xf3f4f407u, 0xcfeaea25u, 0xca6565afu, 0xf47a7a8eu, 0x47aeaee9u, 0x10080818u,
++    0x6fbabad5u, 0xf0787888u, 0x4a25256fu, 0x5c2e2e72u, 0x381c1c24u, 0x57a6a6f1u, 0x73b4b4c7u, 0x97c6c651u,
++    0xcbe8e823u, 0xa1dddd7cu, 0xe874749cu, 0x3e1f1f21u, 0x964b4bddu, 0x61bdbddcu, 0x0d8b8b86u, 0x0f8a8a85u,
++    0xe0707090u, 0x7c3e3e42u, 0x71b5b5c4u, 0xcc6666aau, 0x904848d8u, 0x06030305u, 0xf7f6f601u, 0x1c0e0e12u,
++    0xc26161a3u, 0x6a35355fu, 0xae5757f9u, 0x69b9b9d0u, 0x17868691u, 0x99c1c158u, 0x3a1d1d27u, 0x279e9eb9u,
++    0xd9e1e138u, 0xebf8f813u, 0x2b9898b3u, 0x22111133u, 0xd26969bbu, 0xa9d9d970u, 0x078e8e89u, 0x339494a7u,
++    0x2d9b9bb6u, 0x3c1e1e22u, 0x15878792u, 0xc9e9e920u, 0x87cece49u, 0xaa5555ffu, 0x50282878u, 0xa5dfdf7au,
++    0x038c8c8fu, 0x59a1a1f8u, 0x09898980u, 0x1a0d0d17u, 0x65bfbfdau, 0xd7e6e631u, 0x844242c6u, 0xd06868b8u,
++    0x824141c3u, 0x299999b0u, 0x5a2d2d77u, 0x1e0f0f11u, 0x7bb0b0cbu, 0xa85454fcu, 0x6dbbbbd6u, 0x2c16163au,
++};
++
++static LUKS2_IRODATA const uint32_t aes_td0[256] = {
++    0x51f4a750u, 0x7e416553u, 0x1a17a4c3u, 0x3a275e96u, 0x3bab6bcbu, 0x1f9d45f1u, 0xacfa58abu, 0x4be30393u,
++    0x2030fa55u, 0xad766df6u, 0x88cc7691u, 0xf5024c25u, 0x4fe5d7fcu, 0xc52acbd7u, 0x26354480u, 0xb562a38fu,
++    0xdeb15a49u, 0x25ba1b67u, 0x45ea0e98u, 0x5dfec0e1u, 0xc32f7502u, 0x814cf012u, 0x8d4697a3u, 0x6bd3f9c6u,
++    0x038f5fe7u, 0x15929c95u, 0xbf6d7aebu, 0x955259dau, 0xd4be832du, 0x587421d3u, 0x49e06929u, 0x8ec9c844u,
++    0x75c2896au, 0xf48e7978u, 0x99583e6bu, 0x27b971ddu, 0xbee14fb6u, 0xf088ad17u, 0xc920ac66u, 0x7dce3ab4u,
++    0x63df4a18u, 0xe51a3182u, 0x97513360u, 0x62537f45u, 0xb16477e0u, 0xbb6bae84u, 0xfe81a01cu, 0xf9082b94u,
++    0x70486858u, 0x8f45fd19u, 0x94de6c87u, 0x527bf8b7u, 0xab73d323u, 0x724b02e2u, 0xe31f8f57u, 0x6655ab2au,
++    0xb2eb2807u, 0x2fb5c203u, 0x86c57b9au, 0xd33708a5u, 0x302887f2u, 0x23bfa5b2u, 0x02036abau, 0xed16825cu,
++    0x8acf1c2bu, 0xa779b492u, 0xf307f2f0u, 0x4e69e2a1u, 0x65daf4cdu, 0x0605bed5u, 0xd134621fu, 0xc4a6fe8au,
++    0x342e539du, 0xa2f355a0u, 0x058ae132u, 0xa4f6eb75u, 0x0b83ec39u, 0x4060efaau, 0x5e719f06u, 0xbd6e1051u,
++    0x3e218af9u, 0x96dd063du, 0xdd3e05aeu, 0x4de6bd46u, 0x91548db5u, 0x71c45d05u, 0x0406d46fu, 0x605015ffu,
++    0x1998fb24u, 0xd6bde997u, 0x894043ccu, 0x67d99e77u, 0xb0e842bdu, 0x07898b88u, 0xe7195b38u, 0x79c8eedbu,
++    0xa17c0a47u, 0x7c420fe9u, 0xf8841ec9u, 0x00000000u, 0x09808683u, 0x322bed48u, 0x1e1170acu, 0x6c5a724eu,
++    0xfd0efffbu, 0x0f853856u, 0x3daed51eu, 0x362d3927u, 0x0a0fd964u, 0x685ca621u, 0x9b5b54d1u, 0x24362e3au,
++    0x0c0a67b1u, 0x9357e70fu, 0xb4ee96d2u, 0x1b9b919eu, 0x80c0c54fu, 0x61dc20a2u, 0x5a774b69u, 0x1c121a16u,
++    0xe293ba0au, 0xc0a02ae5u, 0x3c22e043u, 0x121b171du, 0x0e090d0bu, 0xf28bc7adu, 0x2db6a8b9u, 0x141ea9c8u,
++    0x57f11985u, 0xaf75074cu, 0xee99ddbbu, 0xa37f60fdu, 0xf701269fu, 0x5c72f5bcu, 0x44663bc5u, 0x5bfb7e34u,
++    0x8b432976u, 0xcb23c6dcu, 0xb6edfc68u, 0xb8e4f163u, 0xd731dccau, 0x42638510u, 0x13972240u, 0x84c61120u,
++    0x854a247du, 0xd2bb3df8u, 0xaef93211u, 0xc729a16du, 0x1d9e2f4bu, 0xdcb230f3u, 0x0d8652ecu, 0x77c1e3d0u,
++    0x2bb3166cu, 0xa970b999u, 0x119448fau, 0x47e96422u, 0xa8fc8cc4u, 0xa0f03f1au, 0x567d2cd8u, 0x223390efu,
++    0x87494ec7u, 0xd938d1c1u, 0x8ccaa2feu, 0x98d40b36u, 0xa6f581cfu, 0xa57ade28u, 0xdab78e26u, 0x3fadbfa4u,
++    0x2c3a9de4u, 0x5078920du, 0x6a5fcc9bu, 0x547e4662u, 0xf68d13c2u, 0x90d8b8e8u, 0x2e39f75eu, 0x82c3aff5u,
++    0x9f5d80beu, 0x69d0937cu, 0x6fd52da9u, 0xcf2512b3u, 0xc8ac993bu, 0x10187da7u, 0xe89c636eu, 0xdb3bbb7bu,
++    0xcd267809u, 0x6e5918f4u, 0xec9ab701u, 0x834f9aa8u, 0xe6956e65u, 0xaaffe67eu, 0x21bccf08u, 0xef15e8e6u,
++    0xbae79bd9u, 0x4a6f36ceu, 0xea9f09d4u, 0x29b07cd6u, 0x31a4b2afu, 0x2a3f2331u, 0xc6a59430u, 0x35a266c0u,
++    0x744ebc37u, 0xfc82caa6u, 0xe090d0b0u, 0x33a7d815u, 0xf104984au, 0x41ecdaf7u, 0x7fcd500eu, 0x1791f62fu,
++    0x764dd68du, 0x43efb04du, 0xccaa4d54u, 0xe49604dfu, 0x9ed1b5e3u, 0x4c6a881bu, 0xc12c1fb8u, 0x4665517fu,
++    0x9d5eea04u, 0x018c355du, 0xfa877473u, 0xfb0b412eu, 0xb3671d5au, 0x92dbd252u, 0xe9105633u, 0x6dd64713u,
++    0x9ad7618cu, 0x37a10c7au, 0x59f8148eu, 0xeb133c89u, 0xcea927eeu, 0xb761c935u, 0xe11ce5edu, 0x7a47b13cu,
++    0x9cd2df59u, 0x55f2733fu, 0x1814ce79u, 0x73c737bfu, 0x53f7cdeau, 0x5ffdaa5bu, 0xdf3d6f14u, 0x7844db86u,
++    0xcaaff381u, 0xb968c43eu, 0x3824342cu, 0xc2a3405fu, 0x161dc372u, 0xbce2250cu, 0x283c498bu, 0xff0d9541u,
++    0x39a80171u, 0x080cb3deu, 0xd8b4e49cu, 0x6456c190u, 0x7bcb8461u, 0xd532b670u, 0x486c5c74u, 0xd0b85742u,
++};
++
 +void luks2_aes128_set_key(struct luks2_aes128_ctx *ctx, const uint8_t key[16])
 +{
 +    for (int i = 0; i < 4; i++)
@@ -2498,96 +2674,114 @@ index 00000000..8a21da5f
 +        }
 +        ctx->rk[i] = ctx->rk[i - 4] ^ t;
 +    }
++
++    /* Equivalent inverse cipher round keys for Td0 decryption */
++    for (int j = 0; j < 4; j++) {
++        ctx->irk[j] = ctx->rk[40 + j];
++        ctx->irk[40 + j] = ctx->rk[j];
++    }
++    for (int r = 1; r < 10; r++) {
++        for (int j = 0; j < 4; j++)
++            ctx->irk[r * 4 + j] = inv_mix_col(ctx->rk[(10 - r) * 4 + j]);
++    }
 +}
 +
 +LUKS2_ICODE void luks2_aes128_encrypt_block(const struct luks2_aes128_ctx *ctx,
 +                                            const uint8_t in[16], uint8_t out[16])
 +{
-+    uint32_t c0 = load_be32(in +  0) ^ ctx->rk[0];
-+    uint32_t c1 = load_be32(in +  4) ^ ctx->rk[1];
-+    uint32_t c2 = load_be32(in +  8) ^ ctx->rk[2];
-+    uint32_t c3 = load_be32(in + 12) ^ ctx->rk[3];
++    const uint32_t *rk = ctx->rk;
++    uint32_t c0 = load_be32(in +  0) ^ rk[0];
++    uint32_t c1 = load_be32(in +  4) ^ rk[1];
++    uint32_t c2 = load_be32(in +  8) ^ rk[2];
++    uint32_t c3 = load_be32(in + 12) ^ rk[3];
 +
-+    for (int r = 1; r <= 10; r++) {
-+        /* SubBytes + ShiftRows */
-+        uint32_t n0 = ((uint32_t)aes_sbox[(c0 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_sbox[(c1 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_sbox[(c2 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_sbox[ c3        & 0xffu];
-+        uint32_t n1 = ((uint32_t)aes_sbox[(c1 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_sbox[(c2 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_sbox[(c3 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_sbox[ c0        & 0xffu];
-+        uint32_t n2 = ((uint32_t)aes_sbox[(c2 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_sbox[(c3 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_sbox[(c0 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_sbox[ c1        & 0xffu];
-+        uint32_t n3 = ((uint32_t)aes_sbox[(c3 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_sbox[(c0 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_sbox[(c1 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_sbox[ c2        & 0xffu];
-+        if (r < 10) {
-+            n0 = mix_col(n0);
-+            n1 = mix_col(n1);
-+            n2 = mix_col(n2);
-+            n3 = mix_col(n3);
-+        }
-+        c0 = n0 ^ ctx->rk[r * 4 + 0];
-+        c1 = n1 ^ ctx->rk[r * 4 + 1];
-+        c2 = n2 ^ ctx->rk[r * 4 + 2];
-+        c3 = n3 ^ ctx->rk[r * 4 + 3];
++    for (int r = 1; r < 10; r++) {
++        rk += 4;
++        uint32_t n0 = aes_te0[(c0 >> 24) & 0xffu] ^
++                      rotr32(aes_te0[(c1 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_te0[(c2 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_te0[ c3        & 0xffu], 24) ^ rk[0];
++        uint32_t n1 = aes_te0[(c1 >> 24) & 0xffu] ^
++                      rotr32(aes_te0[(c2 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_te0[(c3 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_te0[ c0        & 0xffu], 24) ^ rk[1];
++        uint32_t n2 = aes_te0[(c2 >> 24) & 0xffu] ^
++                      rotr32(aes_te0[(c3 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_te0[(c0 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_te0[ c1        & 0xffu], 24) ^ rk[2];
++        uint32_t n3 = aes_te0[(c3 >> 24) & 0xffu] ^
++                      rotr32(aes_te0[(c0 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_te0[(c1 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_te0[ c2        & 0xffu], 24) ^ rk[3];
++        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
 +    }
 +
-+    store_be32(out +  0, c0);
-+    store_be32(out +  4, c1);
-+    store_be32(out +  8, c2);
-+    store_be32(out + 12, c3);
++    rk += 4;
++    store_be32(out +  0, (((uint32_t)aes_sbox[(c0 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_sbox[(c1 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_sbox[(c2 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_sbox[ c3        & 0xffu]) ^ rk[0]);
++    store_be32(out +  4, (((uint32_t)aes_sbox[(c1 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_sbox[(c2 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_sbox[(c3 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_sbox[ c0        & 0xffu]) ^ rk[1]);
++    store_be32(out +  8, (((uint32_t)aes_sbox[(c2 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_sbox[(c3 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_sbox[(c0 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_sbox[ c1        & 0xffu]) ^ rk[2]);
++    store_be32(out + 12, (((uint32_t)aes_sbox[(c3 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_sbox[(c0 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_sbox[(c1 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_sbox[ c2        & 0xffu]) ^ rk[3]);
 +}
 +
 +LUKS2_ICODE void luks2_aes128_decrypt_block(const struct luks2_aes128_ctx *ctx,
 +                                            const uint8_t in[16], uint8_t out[16])
 +{
-+    uint32_t c0 = load_be32(in +  0) ^ ctx->rk[40];
-+    uint32_t c1 = load_be32(in +  4) ^ ctx->rk[41];
-+    uint32_t c2 = load_be32(in +  8) ^ ctx->rk[42];
-+    uint32_t c3 = load_be32(in + 12) ^ ctx->rk[43];
++    const uint32_t *rk = ctx->irk;
++    uint32_t c0 = load_be32(in +  0) ^ rk[0];
++    uint32_t c1 = load_be32(in +  4) ^ rk[1];
++    uint32_t c2 = load_be32(in +  8) ^ rk[2];
++    uint32_t c3 = load_be32(in + 12) ^ rk[3];
 +
-+    for (int r = 9; r >= 0; r--) {
-+        /* InvShiftRows + InvSubBytes */
-+        uint32_t n0 = ((uint32_t)aes_inv_sbox[(c0 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_inv_sbox[(c3 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_inv_sbox[(c2 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_inv_sbox[ c1        & 0xffu];
-+        uint32_t n1 = ((uint32_t)aes_inv_sbox[(c1 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_inv_sbox[(c0 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_inv_sbox[(c3 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_inv_sbox[ c2        & 0xffu];
-+        uint32_t n2 = ((uint32_t)aes_inv_sbox[(c2 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_inv_sbox[(c1 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_inv_sbox[(c0 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_inv_sbox[ c3        & 0xffu];
-+        uint32_t n3 = ((uint32_t)aes_inv_sbox[(c3 >> 24) & 0xffu] << 24) |
-+                      ((uint32_t)aes_inv_sbox[(c2 >> 16) & 0xffu] << 16) |
-+                      ((uint32_t)aes_inv_sbox[(c1 >>  8) & 0xffu] <<  8) |
-+                       (uint32_t)aes_inv_sbox[ c0        & 0xffu];
-+        n0 ^= ctx->rk[r * 4 + 0];
-+        n1 ^= ctx->rk[r * 4 + 1];
-+        n2 ^= ctx->rk[r * 4 + 2];
-+        n3 ^= ctx->rk[r * 4 + 3];
-+        if (r > 0) {
-+            c0 = inv_mix_col(n0);
-+            c1 = inv_mix_col(n1);
-+            c2 = inv_mix_col(n2);
-+            c3 = inv_mix_col(n3);
-+        } else {
-+            c0 = n0; c1 = n1; c2 = n2; c3 = n3;
-+        }
++    for (int r = 1; r < 10; r++) {
++        rk += 4;
++        uint32_t n0 = aes_td0[(c0 >> 24) & 0xffu] ^
++                      rotr32(aes_td0[(c3 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_td0[(c2 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_td0[ c1        & 0xffu], 24) ^ rk[0];
++        uint32_t n1 = aes_td0[(c1 >> 24) & 0xffu] ^
++                      rotr32(aes_td0[(c0 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_td0[(c3 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_td0[ c2        & 0xffu], 24) ^ rk[1];
++        uint32_t n2 = aes_td0[(c2 >> 24) & 0xffu] ^
++                      rotr32(aes_td0[(c1 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_td0[(c0 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_td0[ c3        & 0xffu], 24) ^ rk[2];
++        uint32_t n3 = aes_td0[(c3 >> 24) & 0xffu] ^
++                      rotr32(aes_td0[(c2 >> 16) & 0xffu], 8) ^
++                      rotr32(aes_td0[(c1 >>  8) & 0xffu], 16) ^
++                      rotr32(aes_td0[ c0        & 0xffu], 24) ^ rk[3];
++        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
 +    }
 +
-+    store_be32(out +  0, c0);
-+    store_be32(out +  4, c1);
-+    store_be32(out +  8, c2);
-+    store_be32(out + 12, c3);
++    rk += 4;
++    store_be32(out +  0, (((uint32_t)aes_inv_sbox[(c0 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_inv_sbox[(c3 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_inv_sbox[(c2 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_inv_sbox[ c1        & 0xffu]) ^ rk[0]);
++    store_be32(out +  4, (((uint32_t)aes_inv_sbox[(c1 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_inv_sbox[(c0 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_inv_sbox[(c3 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_inv_sbox[ c2        & 0xffu]) ^ rk[1]);
++    store_be32(out +  8, (((uint32_t)aes_inv_sbox[(c2 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_inv_sbox[(c1 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_inv_sbox[(c0 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_inv_sbox[ c3        & 0xffu]) ^ rk[2]);
++    store_be32(out + 12, (((uint32_t)aes_inv_sbox[(c3 >> 24) & 0xffu] << 24) |
++                          ((uint32_t)aes_inv_sbox[(c2 >> 16) & 0xffu] << 16) |
++                          ((uint32_t)aes_inv_sbox[(c1 >>  8) & 0xffu] <<  8) |
++                           (uint32_t)aes_inv_sbox[ c0        & 0xffu]) ^ rk[3]);
 +}
 +
 +void luks2_xts_set_key(struct luks2_xts_ctx *ctx, const uint8_t key[LUKS2_XTS_KEY_SIZE])
@@ -2723,10 +2917,10 @@ index 00000000..8a21da5f
 +}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.h b/firmware/target/arm/sl6801/yp3/luks2_crypto.h
 new file mode 100644
-index 00000000..298c3cfa
+index 00000000..a4e21a13
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_crypto.h
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,130 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable cryptographic primitives for SL6801 (YP3) LUKS2 full-disk encryption:
@@ -2828,6 +3022,7 @@ index 00000000..298c3cfa
 +/* AES-128 & AES-128-XTS (plain64, 512-byte sectors) */
 +struct luks2_aes128_ctx {
 +    uint32_t rk[44];
++    uint32_t irk[44];
 +};
 +
 +struct luks2_xts_ctx {
