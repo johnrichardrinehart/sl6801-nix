@@ -55,6 +55,7 @@
         {
           lib = {
             mkRockboxYp3Variant = import ./nix/lib/mk-rockbox-yp3-variant.nix;
+            mkRockboxYp3Deployer = import ./nix/lib/mk-rockbox-yp3-deployer.nix;
             inherit (rockboxConfigLib)
               rockboxConfigModule
               rockboxConfigType
@@ -95,8 +96,22 @@
                 patches = basePatches ++ (args.patches or [ ]);
               }
             );
+          mkDeployer =
+            args:
+            import ./nix/lib/mk-rockbox-yp3-deployer.nix (
+              {
+                inherit pkgs;
+                rockslopSrc = inputs.rockslop;
+              }
+              // args
+            );
+          mkApp = pkg: {
+            type = "app";
+            program = pkgs.lib.getExe pkg;
+            inherit (pkg) meta;
+          };
         in
-        {
+        rec {
           packages = rec {
             smtlink-dump = pkgs.callPackage ./nix/packages/smtlink-dump.nix {
               src = inputs.smartlink-flash;
@@ -148,7 +163,27 @@
               patches = [ ./patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch ];
             };
 
+            deploy-yp3-firmware = mkDeployer {
+              name = "deploy-yp3-firmware";
+              firmware = rockbox-yp3-firmware;
+              inherit smtlink-dump;
+            };
+
+            deploy-yp3-bt-obex = mkDeployer {
+              name = "deploy-yp3-bt-obex";
+              firmware = rockbox-yp3-bt-obex;
+              inherit smtlink-dump;
+            };
+
+            deploy-yp3 = deploy-yp3-bt-obex;
+
             default = rockbox-yp3-firmware;
+          };
+
+          apps = {
+            deploy-yp3 = mkApp packages.deploy-yp3;
+            deploy-yp3-bt-obex = mkApp packages.deploy-yp3-bt-obex;
+            deploy-yp3-firmware = mkApp packages.deploy-yp3-firmware;
           };
         };
     };

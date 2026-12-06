@@ -62,6 +62,8 @@
           rockbox-yp3-firmware
           rockbox-yp3-bt-obex
           rockbox-yp3-bt-obex-sim
+          deploy-yp3-firmware
+          deploy-yp3-bt-obex
           ;
 
         bt-obex-tests = import ../checks/bt-obex-tests.nix {

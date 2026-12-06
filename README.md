@@ -19,9 +19,24 @@ nix build .#rockbox-yp3-bt-obex       # release firmware with Bluetooth OBEX Obj
 nix build .#rockbox-yp3-bt-obex-dev   # development firmware with Bluetooth OBEX and dev log
 nix run   .#rockbox-yp3-bt-obex-sim   # native Linux SDL simulator with Bluetooth OBEX enabled
 nix build .#rockbox-yp3-config        # typed Rockbox config.cfg built from flake.lib.rockboxModules.yp3Defaults
+nix run   .#deploy-yp3                # turnkey flash + SD card installer (rockbox-yp3-bt-obex)
+nix run   .#deploy-yp3-firmware       # turnkey flash + SD card installer (rockbox-yp3-firmware)
 nix build .#smtlink-dump              # USB flash dumper and flasher (301a:2800 / 301a:2801)
 nix build .#fwhelper                  # flash image scanner and dump2fw converter
 ```
+
+## Turnkey deployment
+
+Run one command to flash firmware, verify checksums, reboot the player, wait for Rockbox USB storage, and install `/.rockbox`:
+
+```console
+nix run .#deploy-yp3                  # full flash + /.rockbox install (rockbox-yp3-bt-obex)
+nix run .#deploy-yp3 -- --flash-only  # flash, verify CRC-16, and reboot without touching the SD card
+nix run .#deploy-yp3 -- --card-only   # wait for USB storage and install /.rockbox without flashing
+nix run .#deploy-yp3 -- --boot-only   # reboot a player stuck in ROM USB mode (301a:2800) into Rockbox
+```
+
+The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, verifies both firmware and bootloader CRC-16 checksums before reboot, and supports plain FAT32 and LUKS2 SD cards. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
 
 ## Typed Rockbox configuration
 
