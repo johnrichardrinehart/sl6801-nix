@@ -81,6 +81,7 @@
             ./patches/theme/0001-cabbiev2-numeric-battery.patch
             ./patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch
             ./patches/luks2/0001-yp3-luks2-fde.patch
+            ./patches/battery-ui/0001-yp3-adaptive-battery-model-and-bv-ui.patch
           ];
           mkVariant =
             args:

@@ -88,6 +88,20 @@
           testSrc = ../../tests/luks2/test_luks2.c;
         };
 
+        batt-model-tests = import ../checks/batt-model-tests.nix {
+          inherit pkgs;
+          rockboxSrc = inputs.rockbox-yp3;
+          basePatches = [
+            ../../patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch
+            ../../patches/volume/0001-yp3-enable-perceptual-volume-25-steps.patch
+            ../../patches/theme/0001-cabbiev2-numeric-battery.patch
+            ../../patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch
+            ../../patches/luks2/0001-yp3-luks2-fde.patch
+          ];
+          battPatch = ../../patches/battery-ui/0001-yp3-adaptive-battery-model-and-bv-ui.patch;
+          testSrc = ../../tests/batt-model/test_batt_model.c;
+        };
+
         rockbox-config-tests = import ../checks/rockbox-config-tests.nix {
           inherit pkgs;
           rockboxConfigLib = import ../lib/rockbox-config.nix { inherit (pkgs) lib; };

@@ -1,0 +1,1160 @@
+diff --git a/apps/gui/skin_engine/skin_tokens.c b/apps/gui/skin_engine/skin_tokens.c
+index 9618cdea..323e692e 100644
+--- a/apps/gui/skin_engine/skin_tokens.c
++++ b/apps/gui/skin_engine/skin_tokens.c
+@@ -31,6 +31,9 @@
+ #include "status.h"
+ #include "power.h"
+ #include "powermgmt.h"
++#ifdef YP3_SL6801
++#include "yp3_batt_model.h"
++#endif
+ #include "sound.h"
+ #include "debug.h"
+ #include "cuesheet.h"
+@@ -1440,6 +1443,34 @@ const char *get_token_value(struct gui_wps *gwps,
+             }
+             numeric_buf = buf;
+             goto gtv_ret_numeric_tag_info;
++
++        case SKIN_TOKEN_VOLUME_PERCENT:
++        {
++            int minvol = sound_min(SOUND_VOLUME);
++            int maxvol = sound_max(SOUND_VOLUME);
++            int vol = global_status.volume;
++            int pct;
++            if (vol <= minvol) {
++                pct = 0;
++            } else if (vol >= maxvol) {
++                pct = 100;
++            }
++#ifdef HAVE_PERCEPTUAL_VOLUME
++            else if (global_settings.volume_adjust_mode == VOLUME_ADJUST_PERCEPTUAL &&
++                     maxvol <= 0) {
++                pct = (int)to_normalized_volume(vol, minvol, maxvol, 100);
++            }
++#endif
++            else {
++                pct = (vol - minvol) * 100 / (maxvol - minvol);
++            }
++            if (pct < 0) pct = 0;
++            if (pct > 100) pct = 100;
++            snprintf(buf, buf_size, "%d", pct);
++            if (intval)
++                *intval = pct + 1;
++            return buf;
++        }
+ #ifdef HAVE_ALBUMART
+         case SKIN_TOKEN_ALBUMART_FOUND:
+             if (SKINOFFSETTOPTR(get_skin_buffer(data), data->albumart))
+@@ -1509,11 +1540,16 @@ const char *get_token_value(struct gui_wps *gwps,
+         case SKIN_TOKEN_BATTERY_TIME:
+         {
+             int t = battery_time();
++#ifdef YP3_SL6801
++            batt_model_format_eta(t, battery_level(), buf, buf_size);
++            return buf;
++#else
+             if (t >= 0)
+                 snprintf(buf, buf_size, "%dh %dm", t / 60, t % 60);
+             else
+                 return "?h ?m";
+             return buf;
++#endif
+         }
+ 
+ #if CONFIG_CHARGING
+diff --git a/apps/gui/statusbar.c b/apps/gui/statusbar.c
+index d6add1cb..975a3ba7 100644
+--- a/apps/gui/statusbar.c
++++ b/apps/gui/statusbar.c
+@@ -29,6 +29,11 @@
+ #include "metadata.h"
+ #include "icons.h"
+ #include "powermgmt.h"
++#include "power.h"
++#include "misc.h"
++#ifdef YP3_SL6801
++#include "yp3_batt_model.h"
++#endif
+ #include "usb.h"
+ #ifdef HAVE_BLUETOOTH
+ #include "bluetooth.h"
+@@ -275,6 +280,150 @@ static struct screen * sb_fill_bar_info(struct gui_statusbar * bar)
+     return display;
+ }
+ 
++#ifdef YP3_SL6801
++static int yp3_volume_percent(int volume)
++{
++    const int minvol = sound_min(SOUND_VOLUME);
++    const int maxvol = sound_max(SOUND_VOLUME);
++    int pct;
++
++    if (volume <= minvol)
++        return 0;
++    if (volume >= maxvol)
++        return 100;
++#ifdef HAVE_PERCEPTUAL_VOLUME
++    if (global_settings.volume_adjust_mode == VOLUME_ADJUST_PERCEPTUAL &&
++        maxvol <= 0)
++        pct = (int)to_normalized_volume(volume, minvol, maxvol, 100);
++    else
++#endif
++        pct = (volume - minvol) * 100 / (maxvol - minvol);
++    if (pct < 0)
++        pct = 0;
++    else if (pct > 100)
++        pct = 100;
++    return pct;
++}
++
++static void yp3_draw_compact_statusbar(struct gui_statusbar *bar,
++                                       struct screen *display,
++                                       struct viewport *vp,
++                                       int eta_min)
++{
++    int x = 1;
++    int limit_x = vp->width - 1;
++    unsigned int w, h;
++
++#if CONFIG_RTC
++    /* Reserve exact space for the right-aligned clock */
++    limit_x = vp->width - 33;
++    gui_statusbar_time(display, bar->time);
++    bar->last_tm_min = bar->time->tm_min;
++#endif
++
++    if (bar->info.battery_state) {
++        char bbuf[12];
++        bool ext = false;
++#ifdef HAVE_USB_POWER
++        ext = ext || bar->info.usb_inserted;
++#endif
++#if CONFIG_CHARGING
++        ext = ext || bar->info.inserted;
++#endif
++        bool chg = false;
++#if CONFIG_CHARGING
++        chg = charging_state();
++#endif
++        batt_model_format_badge(eta_min, bar->info.battlevel, chg, ext,
++                                bbuf, sizeof(bbuf));
++        font_getstringsize(bbuf, &w, &h, FONT_SYSFIXED);
++        if (h <= STATUSBAR_HEIGHT && x + (int)w <= limit_x) {
++            display->putsxy(x, STATUSBAR_Y_POS, bbuf);
++            x += (int)w + 3;
++        }
++    }
++
++#ifdef HAVE_RECORDING
++    bool recscreen_on = in_recording_screen();
++    if (!recscreen_on)
++#endif
++    {
++        char vbuf[8];
++        snprintf(vbuf, sizeof(vbuf), "V%d", yp3_volume_percent(bar->info.volume));
++        font_getstringsize(vbuf, &w, &h, FONT_SYSFIXED);
++        if (h <= STATUSBAR_HEIGHT && x + (int)w <= limit_x) {
++            display->putsxy(x, STATUSBAR_Y_POS, vbuf);
++            x += (int)w + 3;
++        }
++        bar->last_volume = bar->info.volume;
++        bar->redraw_volume = false;
++    }
++
++    if (x + STATUSBAR_PLAY_STATE_WIDTH <= limit_x) {
++        display->mono_bitmap(bitmap_icons_7x8[current_playmode() + Icon_Play],
++                             x, STATUSBAR_Y_POS,
++                             STATUSBAR_PLAY_STATE_WIDTH, SB_ICON_HEIGHT);
++        x += STATUSBAR_PLAY_STATE_WIDTH + 1;
++    }
++
++#ifdef HAVE_RECORDING
++    if (!recscreen_on)
++#endif
++    {
++        int rep_icon = -1;
++        switch (bar->info.repeat) {
++#ifdef AB_REPEAT_ENABLE
++            case REPEAT_AB:  rep_icon = Icon_RepeatAB;  break;
++#endif
++            case REPEAT_ONE: rep_icon = Icon_RepeatOne; break;
++            case REPEAT_ALL:
++            case REPEAT_SHUFFLE: rep_icon = Icon_Repeat; break;
++        }
++        if (rep_icon >= 0 && x + STATUSBAR_PLAY_MODE_WIDTH <= limit_x) {
++            display->mono_bitmap(bitmap_icons_7x8[rep_icon], x, STATUSBAR_Y_POS,
++                                 STATUSBAR_PLAY_MODE_WIDTH, SB_ICON_HEIGHT);
++            x += STATUSBAR_PLAY_MODE_WIDTH + 1;
++        }
++        if (bar->info.shuffle && x + STATUSBAR_SHUFFLE_WIDTH <= limit_x) {
++            display->mono_bitmap(bitmap_icons_7x8[Icon_Shuffle], x, STATUSBAR_Y_POS,
++                                 STATUSBAR_SHUFFLE_WIDTH, SB_ICON_HEIGHT);
++            x += STATUSBAR_SHUFFLE_WIDTH + 1;
++        }
++    }
++
++#ifdef HAVE_BLUETOOTH
++    if (bar->info.bt_status != BT_STATUS_OFF) {
++        int bt_w = (bar->info.bt_battery < 0)
++                   ? STATUSBAR_BT_WIDTH
++                   : (STATUSBAR_BT_BATTERY_WIDTH + 1 + STATUSBAR_BT_WIDTH - 2);
++        if (x + bt_w <= limit_x) {
++            if (bar->info.bt_battery < 0) {
++                display->mono_bitmap(
++                    bitmap_icons_7x8[bar->info.bt_status == BT_STATUS_ON ?
++                                     Icon_Bluetooth : Icon_Bluetooth_Connected],
++                    x, STATUSBAR_Y_POS, STATUSBAR_BT_WIDTH, SB_ICON_HEIGHT);
++            } else {
++                int bh = STATUSBAR_BATTERY_HEIGHT - 1;
++                display->mono_bitmap_part(bitmap_icons_7x8[Icon_Bluetooth], 1, 0,
++                                          STATUSBAR_BT_WIDTH,
++                                          x + STATUSBAR_BT_BATTERY_WIDTH + 1,
++                                          STATUSBAR_Y_POS, STATUSBAR_BT_WIDTH - 2,
++                                          SB_ICON_HEIGHT);
++                display->drawpixel(x + STATUSBAR_BT_BATTERY_WIDTH / 2,
++                                   STATUSBAR_Y_POS);
++                display->drawrect(x, STATUSBAR_Y_POS + 1,
++                                  STATUSBAR_BT_BATTERY_WIDTH, bh);
++                int fill = (bar->info.bt_battery * (bh - 2) + 99) / 100;
++                if (fill > 0)
++                    display->vline(x + 1, STATUSBAR_Y_POS + bh - fill,
++                                   STATUSBAR_Y_POS + bh - 1);
++            }
++        }
++    }
++#endif
++}
++#endif /* YP3_SL6801 */
++
+ void gui_statusbar_draw(struct gui_statusbar * bar, bool force_redraw, struct viewport *vp)
+ {
+     struct viewport *last_vp = NULL;
+@@ -282,8 +431,20 @@ void gui_statusbar_draw(struct gui_statusbar * bar, bool force_redraw, struct vi
+     if (!display)
+         return;
+ 
++#ifdef YP3_SL6801
++    static int last_eta = -2;
++    int cur_eta = battery_time();
++#if !defined(SIMULATOR)
++    if (!bar->info.usb_inserted)
++        yp3_batt_model_save(false);
++#endif
++#endif
++
+     /* only redraw if forced to, or info has changed */
+     if (force_redraw || bar->redraw_volume ||
++#ifdef YP3_SL6801
++        (cur_eta != last_eta) ||
++#endif
+ #if CONFIG_RTC
+         (bar->time->tm_min != bar->last_tm_min) ||
+ #endif
+@@ -295,6 +456,17 @@ void gui_statusbar_draw(struct gui_statusbar * bar, bool force_redraw, struct vi
+         display->set_drawmode(DRMODE_SOLID);
+         display->setfont(FONT_SYSFIXED);
+ 
++#ifdef YP3_SL6801
++        last_eta = cur_eta;
++        if (global_settings.battery_display && global_settings.volume_type) {
++            yp3_draw_compact_statusbar(bar, display, vp, cur_eta);
++            display->setfont(FONT_UI);
++            display->set_viewport(last_vp);
++            bar->lastinfo = bar->info;
++            return;
++        }
++#endif
++
+         if (bar->info.battery_state)
+             gui_statusbar_icon_battery(display, bar->info.battlevel,
+                                        bar->info.batt_charge_step);
+diff --git a/apps/main.c b/apps/main.c
+index c5f4e077..c8a838e7 100644
+--- a/apps/main.c
++++ b/apps/main.c
+@@ -514,6 +514,9 @@ static void init(void)
+ #ifdef HAVE_YP3_LUKS2
+ #include "luks2-yp3.h"
+ #endif
++#if defined(YP3_SL6801) && !defined(SIMULATOR)
++#include "yp3_batt_model.h"
++#endif
+ #include "errno.h"
+ 
+ static void init(void) INIT_ATTR;
+@@ -799,6 +802,9 @@ static void init(void)
+     CHART(">init_battery_tables");
+     init_battery_tables();
+     CHART("<init_battery_tables");
++#if defined(YP3_SL6801) && !defined(SIMULATOR)
++    yp3_batt_model_load();
++#endif
+ #ifdef HAVE_DIRCACHE
+     CHART(">init_dircache(true)");
+     rc = init_dircache(true);
+diff --git a/apps/misc.c b/apps/misc.c
+index a5762bb3..d27e3f44 100644
+--- a/apps/misc.c
++++ b/apps/misc.c
+@@ -53,6 +53,9 @@
+ #include "kernel.h"
+ #include "power.h"
+ #include "powermgmt.h"
++#if defined(YP3_SL6801) && !defined(SIMULATOR)
++#include "yp3_batt_model.h"
++#endif
+ #include "backlight.h"
+ #include "font.h"
+ #include "splash.h"
+@@ -373,6 +376,9 @@ static bool clean_shutdown(enum shutdown_type sd_type,
+     }
+ 
+     status_save(true);
++#if defined(YP3_SL6801) && !defined(SIMULATOR)
++    yp3_batt_model_save(true);
++#endif
+ 
+ #if CONFIG_CHARGING && !defined(HAVE_POWEROFF_WHILE_CHARGING)
+     if(!charger_inserted())
+@@ -681,6 +687,9 @@ long default_event_handler_ex(long event, void (*callback)(void *), void *parame
+ #if !defined(USB_NONE) && !defined(USB_HANDLED_BY_OF)
+             check_bootfile(false); /* gets initial size */
+ #endif
++#endif
++#if defined(YP3_SL6801) && !defined(SIMULATOR)
++            yp3_batt_model_save(true);
+ #endif
+             gui_usb_screen_run(false, seqnum);
+ #ifdef BOOTFILE
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index 4680678e..7f783ace 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -311,6 +311,9 @@ common/ap_int.c
+ common/version.c
+ common/config.c
+ common/crc32.c
++#ifdef YP3_SL6801
++common/yp3_batt_model.c
++#endif
+ #ifdef MODEL_NUMBER
+ common/loader_strerror.c
+ #endif
+diff --git a/firmware/common/yp3_batt_model.c b/firmware/common/yp3_batt_model.c
+new file mode 100644
+index 00000000..5c092e01
+--- /dev/null
++++ b/firmware/common/yp3_batt_model.c
+@@ -0,0 +1,513 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Adaptive in-device battery energy (Wh) and remaining-time (ETA) model for
++ * the Smartlink SL6801 (Rockbox YP3).
++ *
++ * Voltage -> usable energy (mW*s) is represented across 10 piecewise voltage
++ * bins anchored on the measured YP3 discharge curve. Operating-mode power
++ * draw (mW) is tracked for four modes (base, backlight, BT, BT+backlight) with
++ * BATT_MODE_BASE anchored at 58 mW so per-bin usable energy and relative mode
++ * load factors remain uniquely identifiable without a coulomb counter.
++ */
++#include "yp3_batt_model.h"
++#include <stdio.h>
++#include <string.h>
++
++#define BATT_MODEL_MAGIC        0x42335059u /* "YP3B" LE */
++#define BATT_MODEL_VERSION      1u
++
++#define BATT_BASE_MW            58u         /* ~15.7 mA @ 3.7 V (~19.1 h on 1110 mWh) */
++#define BATT_PRIOR_BIN_MWS      399600u     /* 111 mWh per 10% bin (1110 mWh total) */
++#define BATT_MIN_BIN_MWS        80000u      /* ~22 mWh min per 10% bin */
++#define BATT_MAX_BIN_MWS        1200000u    /* ~333 mWh max per 10% bin */
++#define BATT_MIN_MODE_MW        30u
++#define BATT_MAX_MODE_MW        400u
++
++#define BATT_UNPLUG_SETTLE_S    30u         /* ignore post-charge relaxation */
++#define BATT_MIN_SEG_DROP_Q8    128u        /* >= 5% SoC drop (0.5 bin) per update */
++#define BATT_MIN_SEG_DT_S       120u        /* >= 2 min continuous discharge */
++#define BATT_MAX_SEG_DT_S       43200u      /* 12 h sanity cap per segment */
++#define BATT_MAX_ETA_MIN        5999
++
++/* Measured SL6801 discharge voltage grid (0%, 10%, ..., 100%) from power-yp3.c */
++static const uint16_t v_grid[BATT_MODEL_BINS + 1u] = {
++    3350, 3551, 3690, 3791, 3834, 3860, 3890, 3976, 4006, 4021, 4075
++};
++
++static const uint16_t prior_mode_mw[BATT_MODEL_MODES] = {
++    BATT_BASE_MW, /* BATT_MODE_BASE  */
++    82u,          /* BATT_MODE_BL    */
++    96u,          /* BATT_MODE_BT    */
++    120u,         /* BATT_MODE_BT_BL */
++};
++
++static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
++{
++    if (v < lo) return lo;
++    if (v > hi) return hi;
++    return v;
++}
++
++static uint16_t clamp_u16(uint32_t v, uint16_t lo, uint16_t hi)
++{
++    return (uint16_t)clamp_u32(v, lo, hi);
++}
++
++/* Map battery voltage (mV) to continuous bin position in Q8 [0 .. 10*256]. */
++static uint16_t mv_to_pos_q8(uint16_t mv)
++{
++    if (mv <= v_grid[0])
++        return 0u;
++    if (mv >= v_grid[BATT_MODEL_BINS])
++        return (uint16_t)(BATT_MODEL_BINS * 256u);
++
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        if (mv <= v_grid[k + 1u]) {
++            uint32_t span = (uint32_t)(v_grid[k + 1u] - v_grid[k]);
++            uint32_t num = (uint32_t)(mv - v_grid[k]) * 256u;
++            uint32_t frac = span ? ((num + span / 2u) / span) : 0u;
++            if (frac > 256u)
++                frac = 256u;
++            return (uint16_t)(k * 256u + frac);
++        }
++    }
++    return (uint16_t)(BATT_MODEL_BINS * 256u);
++}
++
++/* Integrate usable energy (mW*s) across [lo_q8 .. hi_q8] from bin_mws[]. */
++static uint32_t span_mws(const struct yp3_batt_model *m,
++                         uint16_t lo_q8, uint16_t hi_q8)
++{
++    if (hi_q8 <= lo_q8)
++        return 0u;
++    uint64_t total = 0;
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        uint16_t b_lo = (uint16_t)(k * 256u);
++        uint16_t b_hi = (uint16_t)((k + 1u) * 256u);
++        uint16_t o_lo = lo_q8 > b_lo ? lo_q8 : b_lo;
++        uint16_t o_hi = hi_q8 < b_hi ? hi_q8 : b_hi;
++        if (o_hi > o_lo) {
++            uint32_t frac = (uint32_t)(o_hi - o_lo);
++            total += ((uint64_t)m->bin_mws[k] * frac + 128u) / 256u;
++        }
++    }
++    return total > 0xffffffffULL ? 0xffffffffu : (uint32_t)total;
++}
++
++static void reset_segment(struct yp3_batt_model *m)
++{
++    m->anchor_valid = false;
++    m->anchor_pos_q8 = 0u;
++    m->seg_dt_s = 0u;
++    memset(m->seg_mode_dt, 0, sizeof(m->seg_mode_dt));
++}
++
++static void update_bins_across_span(struct yp3_batt_model *m,
++                                    uint16_t lo_q8, uint16_t hi_q8,
++                                    uint32_t obs_total_mws,
++                                    unsigned slow_div)
++{
++    uint32_t span_q8 = (uint32_t)(hi_q8 - lo_q8);
++    if (span_q8 == 0u)
++        return;
++
++    /* Implied mW*s for one full 10% bin across this span */
++    uint64_t full_bin = ((uint64_t)obs_total_mws * 256ULL + span_q8 / 2u) / span_q8;
++    uint32_t obs_bin = clamp_u32(full_bin > 0xffffffffULL ? 0xffffffffu : (uint32_t)full_bin,
++                                 BATT_MIN_BIN_MWS, BATT_MAX_BIN_MWS);
++
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        uint16_t b_lo = (uint16_t)(k * 256u);
++        uint16_t b_hi = (uint16_t)((k + 1u) * 256u);
++        uint16_t o_lo = lo_q8 > b_lo ? lo_q8 : b_lo;
++        uint16_t o_hi = hi_q8 < b_hi ? hi_q8 : b_hi;
++        if (o_hi <= o_lo)
++            continue;
++
++        uint32_t overlap_q8 = (uint32_t)(o_hi - o_lo);
++        /* Effective EWMA denominator scales inversely with bin coverage */
++        uint32_t base_div = slow_div ? slow_div : (m->bin_obs[k] < 4u ? 2u : 4u);
++        uint32_t eff_div = (base_div * 256u + overlap_q8 / 2u) / overlap_q8;
++        if (eff_div < 2u)
++            eff_div = 2u;
++
++        int64_t diff = (int64_t)obs_bin - (int64_t)m->bin_mws[k];
++        int64_t next = (int64_t)m->bin_mws[k] + diff / (int64_t)eff_div;
++        if (next < (int64_t)BATT_MIN_BIN_MWS)
++            next = BATT_MIN_BIN_MWS;
++        if (next > (int64_t)BATT_MAX_BIN_MWS)
++            next = BATT_MAX_BIN_MWS;
++        m->bin_mws[k] = (uint32_t)next;
++
++        if (m->bin_obs[k] < 0xffffu)
++            m->bin_obs[k]++;
++    }
++
++    /* Gently propagate learned capacity scale to never-observed bins (e.g.
++     * 0..10% when the user recharges before empty) so cell aging still
++     * reflects accurately across the whole curve. */
++    if (!slow_div) {
++        for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++            if (m->bin_obs[k] != 0u)
++                continue;
++            int64_t diff = (int64_t)obs_bin - (int64_t)m->bin_mws[k];
++            int64_t next = (int64_t)m->bin_mws[k] + diff / 8;
++            if (next < (int64_t)BATT_MIN_BIN_MWS)
++                next = BATT_MIN_BIN_MWS;
++            if (next > (int64_t)BATT_MAX_BIN_MWS)
++                next = BATT_MAX_BIN_MWS;
++            m->bin_mws[k] = (uint32_t)next;
++        }
++    }
++    m->dirty = true;
++}
++
++void batt_model_init(struct yp3_batt_model *m)
++{
++    if (!m)
++        return;
++    memset(m, 0, sizeof(*m));
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++)
++        m->bin_mws[k] = BATT_PRIOR_BIN_MWS;
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++)
++        m->mode_mw[i] = prior_mode_mw[i];
++}
++
++void batt_model_sample(struct yp3_batt_model *m, uint16_t mv, uint32_t dt_s,
++                       enum yp3_batt_mode mode, bool charging, bool ext_power)
++{
++    if (!m || mv < 2000u || mv > 5000u)
++        return;
++
++    unsigned mode_idx = (unsigned)mode < BATT_MODEL_MODES ? (unsigned)mode : 0u;
++    if (m->live_valid && m->live_mode != mode_idx)
++        m->live_valid = false;
++
++    if (charging || ext_power) {
++        m->settle_s = 0u;
++        m->filt_valid = false;
++        m->live_valid = false;
++        reset_segment(m);
++        return;
++    }
++
++    if (dt_s == 0u || dt_s > BATT_MAX_SEG_DT_S)
++        return;
++
++    if (m->settle_s < BATT_UNPLUG_SETTLE_S) {
++        uint32_t s = (uint32_t)m->settle_s + dt_s;
++        m->settle_s = s > BATT_UNPLUG_SETTLE_S ? BATT_UNPLUG_SETTLE_S : (uint16_t)s;
++        m->filt_mv = mv;
++        m->filt_valid = true;
++        reset_segment(m);
++        return;
++    }
++
++    if (!m->filt_valid) {
++        m->filt_mv = mv;
++        m->filt_valid = true;
++    } else {
++        m->filt_mv = (uint16_t)(((uint32_t)m->filt_mv * 3u + mv + 2u) / 4u);
++    }
++
++    uint16_t cur_pos_q8 = mv_to_pos_q8(m->filt_mv);
++    if (!m->anchor_valid) {
++        m->anchor_valid = true;
++        m->anchor_pos_q8 = cur_pos_q8;
++        m->seg_dt_s = 0u;
++        memset(m->seg_mode_dt, 0, sizeof(m->seg_mode_dt));
++        return;
++    }
++
++    /* If voltage recovered significantly (e.g. heavy load stopped), re-anchor
++     * upward so the next real discharge starts cleanly without skew. */
++    if (cur_pos_q8 > m->anchor_pos_q8 + 64u) {
++        m->anchor_pos_q8 = cur_pos_q8;
++        m->seg_dt_s = 0u;
++        memset(m->seg_mode_dt, 0, sizeof(m->seg_mode_dt));
++        return;
++    }
++
++    m->seg_dt_s += dt_s;
++    m->seg_mode_dt[mode_idx] += dt_s;
++    if (m->seg_dt_s > BATT_MAX_SEG_DT_S) {
++        m->anchor_pos_q8 = cur_pos_q8;
++        m->seg_dt_s = 0u;
++        memset(m->seg_mode_dt, 0, sizeof(m->seg_mode_dt));
++        return;
++    }
++
++    if (m->anchor_pos_q8 <= cur_pos_q8)
++        return;
++
++    uint16_t drop_q8 = (uint16_t)(m->anchor_pos_q8 - cur_pos_q8);
++    if (drop_q8 < BATT_MIN_SEG_DROP_Q8 || m->seg_dt_s < BATT_MIN_SEG_DT_S)
++        return;
++
++    /* Determine dominant operating mode (>= 75% of segment time) */
++    int dom_mode = -1;
++    uint32_t dom_thresh = (m->seg_dt_s * 3u) / 4u;
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++) {
++        if (m->seg_mode_dt[i] >= dom_thresh) {
++            dom_mode = (int)i;
++            break;
++        }
++    }
++
++    uint64_t e_pred_mws = 0;
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++)
++        e_pred_mws += (uint64_t)m->seg_mode_dt[i] * (uint64_t)m->mode_mw[i];
++    uint32_t e_pred_u32 = e_pred_mws > 0xffffffffULL ? 0xffffffffu : (uint32_t)e_pred_mws;
++
++    uint32_t e_curve_mws = span_mws(m, cur_pos_q8, m->anchor_pos_q8);
++    uint16_t obs_mw = clamp_u16((e_curve_mws + m->seg_dt_s / 2u) / m->seg_dt_s,
++                                BATT_MIN_MODE_MW, BATT_MAX_MODE_MW);
++
++    if (dom_mode == (int)BATT_MODE_BASE) {
++        /* Reference load: directly calibrate voltage->energy bins */
++        update_bins_across_span(m, cur_pos_q8, m->anchor_pos_q8, e_pred_u32, 0u);
++        if (m->mode_obs[BATT_MODE_BASE] < 0xffffu)
++            m->mode_obs[BATT_MODE_BASE]++;
++    } else if (dom_mode > 0) {
++        unsigned dm = (unsigned)dom_mode;
++        uint32_t div = m->mode_obs[dm] < 4u ? 4u : 8u;
++        int32_t diff = (int32_t)obs_mw - (int32_t)m->mode_mw[dm];
++        int32_t next = (int32_t)m->mode_mw[dm] + diff / (int32_t)div;
++        m->mode_mw[dm] = clamp_u16(next < 0 ? 0u : (uint32_t)next,
++                                   BATT_MIN_MODE_MW, BATT_MAX_MODE_MW);
++        if (m->mode_obs[dm] < 0xffffu)
++            m->mode_obs[dm]++;
++        m->dirty = true;
++
++        /* Once mode power is established, gently adapt bin Wh as well */
++        if (m->mode_obs[dm] >= 3u)
++            update_bins_across_span(m, cur_pos_q8, m->anchor_pos_q8, e_pred_u32, 12u);
++    }
++
++    /* Update live drain rate for fast responsiveness in the active mode */
++    if (dom_mode == (int)mode_idx) {
++        if (!m->live_valid) {
++            m->live_mw = obs_mw;
++            m->live_mode = (uint8_t)mode_idx;
++            m->live_valid = true;
++        } else {
++            m->live_mw = clamp_u16(((uint32_t)m->live_mw * 2u + obs_mw + 1u) / 3u,
++                                   BATT_MIN_MODE_MW, BATT_MAX_MODE_MW);
++        }
++    }
++
++    m->total_discharge_s += m->seg_dt_s;
++    m->anchor_pos_q8 = cur_pos_q8;
++    m->seg_dt_s = 0u;
++    memset(m->seg_mode_dt, 0, sizeof(m->seg_mode_dt));
++}
++
++static uint16_t effective_mw(const struct yp3_batt_model *m,
++                             enum yp3_batt_mode mode)
++{
++    unsigned idx = (unsigned)mode < BATT_MODEL_MODES ? (unsigned)mode : 0u;
++    uint16_t base = m->mode_mw[idx];
++    if (base < BATT_MIN_MODE_MW)
++        base = prior_mode_mw[idx];
++    if (m->live_valid && m->live_mode == idx)
++        return (uint16_t)(((uint32_t)base + (uint32_t)m->live_mw + 1u) / 2u);
++    return base;
++}
++
++int batt_model_eta_minutes(const struct yp3_batt_model *m, uint16_t mv,
++                           enum yp3_batt_mode mode)
++{
++    if (!m || mv < 2000u || mv > 5000u)
++        return -1;
++    uint16_t pos_q8 = mv_to_pos_q8(mv);
++    uint32_t rem_mws = span_mws(m, 0u, pos_q8);
++    uint32_t mw = effective_mw(m, mode);
++    uint64_t denom = (uint64_t)mw * 60ULL;
++    uint64_t mins = (rem_mws + denom / 2u) / denom;
++    if (mins > (uint64_t)BATT_MAX_ETA_MIN)
++        mins = BATT_MAX_ETA_MIN;
++    return (int)mins;
++}
++
++uint32_t batt_model_remaining_mwh(const struct yp3_batt_model *m, uint16_t mv)
++{
++    if (!m || mv < 2000u || mv > 5000u)
++        return 0u;
++    uint32_t rem_mws = span_mws(m, 0u, mv_to_pos_q8(mv));
++    return (rem_mws + 1800u) / 3600u;
++}
++
++uint32_t batt_model_total_mwh(const struct yp3_batt_model *m)
++{
++    if (!m)
++        return 0u;
++    uint64_t total = 0;
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++)
++        total += m->bin_mws[k];
++    return (uint32_t)((total + 1800ULL) / 3600ULL);
++}
++
++/* ------------------------------------------------------------------ */
++/* Little-endian serialization with IEEE CRC-32                        */
++
++static void put_le16(uint8_t *p, uint16_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++}
++
++static void put_le32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++    p[2] = (uint8_t)(v >> 16);
++    p[3] = (uint8_t)(v >> 24);
++}
++
++static uint16_t get_le16(const uint8_t *p)
++{
++    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t get_le32(const uint8_t *p)
++{
++    return (uint32_t)p[0] |
++           ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) |
++           ((uint32_t)p[3] << 24);
++}
++
++static uint32_t crc32_ieee(const uint8_t *data, size_t len)
++{
++    uint32_t crc = 0xffffffffu;
++    for (size_t i = 0; i < len; i++) {
++        crc ^= data[i];
++        for (int b = 0; b < 8; b++)
++            crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
++    }
++    return ~crc;
++}
++
++size_t batt_model_serialize(const struct yp3_batt_model *m,
++                            uint8_t out[BATT_MODEL_SERIAL_BYTES])
++{
++    size_t off = 0;
++    put_le32(out + off, BATT_MODEL_MAGIC);   off += 4;
++    put_le32(out + off, BATT_MODEL_VERSION); off += 4;
++    put_le32(out + off, m->total_discharge_s); off += 4;
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        put_le32(out + off, m->bin_mws[k]);
++        off += 4;
++    }
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++) {
++        put_le16(out + off, m->mode_mw[i]);
++        off += 2;
++    }
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        put_le16(out + off, m->bin_obs[k]);
++        off += 2;
++    }
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++) {
++        put_le16(out + off, m->mode_obs[i]);
++        off += 2;
++    }
++    /* Reserved padding (12 bytes) to reach 100 payload + 4 CRC = 104 bytes */
++    memset(out + off, 0, 12u);
++    off += 12u;
++    put_le32(out + off, crc32_ieee(out, off));
++    off += 4u;
++    return off;
++}
++
++bool batt_model_deserialize(struct yp3_batt_model *m,
++                            const uint8_t *in, size_t len)
++{
++    if (!m || !in || len != BATT_MODEL_SERIAL_BYTES)
++        return false;
++    if (get_le32(in + 0u) != BATT_MODEL_MAGIC ||
++        get_le32(in + 4u) != BATT_MODEL_VERSION)
++        return false;
++    uint32_t want_crc = get_le32(in + BATT_MODEL_SERIAL_BYTES - 4u);
++    if (crc32_ieee(in, BATT_MODEL_SERIAL_BYTES - 4u) != want_crc)
++        return false;
++
++    struct yp3_batt_model tmp;
++    batt_model_init(&tmp);
++
++    size_t off = 8u;
++    tmp.total_discharge_s = get_le32(in + off); off += 4u;
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        uint32_t v = get_le32(in + off);
++        off += 4u;
++        if (v < BATT_MIN_BIN_MWS || v > BATT_MAX_BIN_MWS)
++            return false;
++        tmp.bin_mws[k] = v;
++    }
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++) {
++        uint16_t v = get_le16(in + off);
++        off += 2u;
++        if (v < BATT_MIN_MODE_MW || v > BATT_MAX_MODE_MW)
++            return false;
++        tmp.mode_mw[i] = v;
++    }
++    /* Always keep reference gauge anchored */
++    tmp.mode_mw[BATT_MODE_BASE] = BATT_BASE_MW;
++    for (unsigned k = 0; k < BATT_MODEL_BINS; k++) {
++        tmp.bin_obs[k] = get_le16(in + off);
++        off += 2u;
++    }
++    for (unsigned i = 0; i < BATT_MODEL_MODES; i++) {
++        tmp.mode_obs[i] = get_le16(in + off);
++        off += 2u;
++    }
++
++    *m = tmp;
++    return true;
++}
++
++/* ------------------------------------------------------------------ */
++/* Compact statusbar / WPS battery formatters                          */
++
++void batt_model_format_eta(int eta_min, int pct, char *buf, size_t sz)
++{
++    if (!buf || sz == 0u)
++        return;
++    if (eta_min >= 60) {
++        int h = eta_min / 60;
++        int m = eta_min % 60;
++        if (m > 0)
++            snprintf(buf, sz, "%dh%dm", h, m);
++        else
++            snprintf(buf, sz, "%dh", h);
++    } else if (eta_min >= 0) {
++        snprintf(buf, sz, "%dm", eta_min);
++    } else if (pct >= 0 && pct <= 100) {
++        snprintf(buf, sz, "%d%%", pct);
++    } else {
++        snprintf(buf, sz, "?");
++    }
++}
++
++void batt_model_format_badge(int eta_min, int pct, bool charging,
++                             bool ext_power, char *buf, size_t sz)
++{
++    if (!buf || sz == 0u)
++        return;
++    if (charging) {
++        if (pct >= 0 && pct <= 100)
++            snprintf(buf, sz, "B%d%%+", pct);
++        else
++            snprintf(buf, sz, "B?+");
++        return;
++    }
++    if (ext_power) {
++        if (pct >= 0 && pct <= 100)
++            snprintf(buf, sz, "B%d%%", pct);
++        else
++            snprintf(buf, sz, "B?");
++        return;
++    }
++    char eta_str[12];
++    batt_model_format_eta(eta_min, pct, eta_str, sizeof(eta_str));
++    snprintf(buf, sz, "B%s", eta_str);
++}
+diff --git a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
+index 37460ac7..308e1af5 100644
+--- a/firmware/export/config/yp3.h
++++ b/firmware/export/config/yp3.h
+@@ -349,7 +349,11 @@
+ /* With glyph caches this small a glyph read from the card (which sleeps) is
+  * common: text output from the UI and scroll threads takes a lock (font.h) */
+ #define HAVE_FONT_TEXT_LOCK
++#ifndef SIMULATOR
++#define CONFIG_BATTERY_MEASURE (VOLTAGE_MEASURE | TIME_MEASURE)
++#else
+ #define CONFIG_BATTERY_MEASURE VOLTAGE_MEASURE
++#endif
+ /* The PMU charges by itself; power-yp3.c reports input/charging state. */
+ #define CONFIG_CHARGING CHARGING_MONITOR
+ /* Settings > System > Battery > Charge Limit (power-yp3.c) */
+diff --git a/firmware/export/yp3_batt_model.h b/firmware/export/yp3_batt_model.h
+new file mode 100644
+index 00000000..2ae30a2a
+--- /dev/null
++++ b/firmware/export/yp3_batt_model.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Adaptive in-device battery energy (Wh) and remaining-time (ETA) model for
++ * the Smartlink SL6801 (Rockbox YP3).
++ *
++ * Zero Rockbox dependencies so the same source compiles directly under host
++ * ASan/UBSan unit tests as well as the ARMv7-M firmware.
++ */
++#ifndef YP3_BATT_MODEL_H
++#define YP3_BATT_MODEL_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define BATT_MODEL_BINS          10u
++#define BATT_MODEL_MODES         4u
++#define BATT_MODEL_SERIAL_BYTES  104u
++
++/* Operating load modes affecting SL6801 power draw */
++enum yp3_batt_mode {
++    BATT_MODE_BASE  = 0, /* screen off, BT off (reference gauge: 58 mW) */
++    BATT_MODE_BL    = 1, /* backlight on, BT off */
++    BATT_MODE_BT    = 2, /* screen off, BT active */
++    BATT_MODE_BT_BL = 3, /* backlight on, BT active */
++};
++
++struct yp3_batt_model {
++    /* Learned persistent parameters */
++    uint32_t bin_mws[BATT_MODEL_BINS];     /* usable energy per 10% voltage bin (mW*s) */
++    uint16_t mode_mw[BATT_MODEL_MODES];    /* learned load power per mode (mW) */
++    uint16_t bin_obs[BATT_MODEL_BINS];     /* observation count per bin */
++    uint16_t mode_obs[BATT_MODEL_MODES];   /* observation count per mode */
++    uint32_t total_discharge_s;            /* cumulative learned discharge seconds */
++
++    /* Volatile runtime tracking (not persisted) */
++    uint16_t filt_mv;                      /* EWMA-filtered battery voltage (mV) */
++    bool filt_valid;
++    uint16_t settle_s;                     /* seconds off charger since unplug */
++    bool anchor_valid;
++    uint16_t anchor_pos_q8;                /* [0..2560], 256 per 10% bin */
++    uint32_t seg_dt_s;                     /* elapsed seconds in current segment */
++    uint32_t seg_mode_dt[BATT_MODEL_MODES];
++    uint16_t live_mw;                      /* short-term effective drain rate (mW) */
++    uint8_t live_mode;
++    bool live_valid;
++    bool dirty;                            /* learned state changed since last save */
++};
++
++/* Initialize model with calibrated YP3 Li-ion priors (300 mAh / 1110 mWh). */
++void batt_model_init(struct yp3_batt_model *m);
++
++/* Feed one periodic sample: raw averaged voltage (mV), elapsed seconds dt_s,
++ * current load mode, charging flag, and external USB power flag. */
++void batt_model_sample(struct yp3_batt_model *m, uint16_t mv, uint32_t dt_s,
++                       enum yp3_batt_mode mode, bool charging, bool ext_power);
++
++/* Estimate remaining runtime in minutes for current voltage and load mode.
++ * Returns -1 if voltage is invalid (< 2000 mV). */
++int batt_model_eta_minutes(const struct yp3_batt_model *m, uint16_t mv,
++                           enum yp3_batt_mode mode);
++
++/* Estimate remaining usable energy (mWh) at voltage mv, and total learned
++ * full-charge energy (mWh). */
++uint32_t batt_model_remaining_mwh(const struct yp3_batt_model *m, uint16_t mv);
++uint32_t batt_model_total_mwh(const struct yp3_batt_model *m);
++
++/* Serialize/deserialize learned parameters with magic, version, and CRC-32. */
++size_t batt_model_serialize(const struct yp3_batt_model *m,
++                            uint8_t out[BATT_MODEL_SERIAL_BYTES]);
++bool batt_model_deserialize(struct yp3_batt_model *m,
++                            const uint8_t *in, size_t len);
++
++/* Compact UI formatters:
++ * - batt_model_format_eta:   "14h20m", "2h", "29m" (never "0h29m"), or "85%" fallback
++ * - batt_model_format_badge: "B14h20m", "B29m", "B85%+" (charging), "B80%" (USB rest)
++ */
++void batt_model_format_eta(int eta_min, int pct, char *buf, size_t sz);
++void batt_model_format_badge(int eta_min, int pct, bool charging,
++                             bool ext_power, char *buf, size_t sz);
++
++#if defined(YP3_SL6801) && !defined(SIMULATOR) && !defined(BOOTLOADER)
++void yp3_batt_model_load(void);
++void yp3_batt_model_save(bool force);
++#endif
++
++#endif /* YP3_BATT_MODEL_H */
+diff --git a/firmware/target/arm/sl6801/yp3/power-yp3.c b/firmware/target/arm/sl6801/yp3/power-yp3.c
+index c0c7dbd4..3b8411af 100644
+--- a/firmware/target/arm/sl6801/yp3/power-yp3.c
++++ b/firmware/target/arm/sl6801/yp3/power-yp3.c
+@@ -6,7 +6,13 @@
+ #include "kernel.h"
+ #include "power.h"
+ #include "powermgmt.h"
++#include "yp3_batt_model.h"
++#include "backlight.h"
+ #include "backlight-target.h"
++#ifdef HAVE_BLUETOOTH
++#include "bluetooth.h"
++#endif
++#include "file.h"
+ #include "regs/cortex-m/cm_systick.h"
+ #include "pmu-yp3.h"
+ #include "recovery-yp3.h"
+@@ -519,6 +525,106 @@ int _battery_voltage(void)
+     return last_mv;
+ }
+ 
++/* ---- Adaptive battery Wh/ETA model integration --------------------------- */
++#define YP3_BATT_MODEL_PATH "/.rockbox/battery_model.dat"
++#define YP3_BATT_SAVE_INTERVAL_TICKS (600 * HZ)
++
++static struct yp3_batt_model yp3_bmodel;
++static bool yp3_bmodel_inited;
++static long yp3_bmodel_last_tick;
++static long yp3_bmodel_last_save_tick;
++
++static enum yp3_batt_mode yp3_current_batt_mode(void)
++{
++    bool bl = is_backlight_on(true);
++#ifdef HAVE_BLUETOOTH
++    bool bt = bt_status() != BT_STATUS_OFF;
++#else
++    bool bt = false;
++#endif
++    if (bt && bl)
++        return BATT_MODE_BT_BL;
++    if (bt)
++        return BATT_MODE_BT;
++    if (bl)
++        return BATT_MODE_BL;
++    return BATT_MODE_BASE;
++}
++
++int _battery_time(void)
++{
++    if (!yp3_bmodel_inited) {
++        batt_model_init(&yp3_bmodel);
++        yp3_bmodel_last_tick = current_tick;
++        yp3_bmodel_last_save_tick = current_tick;
++        yp3_bmodel_inited = true;
++    }
++
++    int mv = battery_voltage();
++    if (mv < 2000 || mv > 5000)
++        return -1;
++
++    enum yp3_batt_mode mode = yp3_current_batt_mode();
++    long now = current_tick;
++    long dt_ticks = now - yp3_bmodel_last_tick;
++    if (dt_ticks >= 10 * HZ) {
++        uint32_t dt_s = (uint32_t)(dt_ticks / HZ);
++        yp3_bmodel_last_tick += (long)dt_s * HZ;
++        batt_model_sample(&yp3_bmodel, (uint16_t)mv, dt_s, mode,
++                          charging_state(), power_present);
++    }
++
++    return batt_model_eta_minutes(&yp3_bmodel, (uint16_t)mv, mode);
++}
++
++void yp3_batt_model_load(void)
++{
++    if (!yp3_bmodel_inited) {
++        batt_model_init(&yp3_bmodel);
++        yp3_bmodel_last_tick = current_tick;
++        yp3_bmodel_last_save_tick = current_tick;
++        yp3_bmodel_inited = true;
++    }
++
++    int fd = open(YP3_BATT_MODEL_PATH, O_RDONLY);
++    if (fd < 0)
++        return;
++
++    uint8_t buf[BATT_MODEL_SERIAL_BYTES];
++    ssize_t n = read(fd, buf, sizeof(buf));
++    close(fd);
++    if (n == (ssize_t)sizeof(buf)) {
++        struct yp3_batt_model loaded;
++        if (batt_model_deserialize(&loaded, buf, sizeof(buf))) {
++            /* Preserve live runtime filter/settle state */
++            loaded.filt_mv = yp3_bmodel.filt_mv;
++            loaded.filt_valid = yp3_bmodel.filt_valid;
++            loaded.settle_s = yp3_bmodel.settle_s;
++            yp3_bmodel = loaded;
++        }
++    }
++}
++
++void yp3_batt_model_save(bool force)
++{
++    if (!yp3_bmodel_inited || !yp3_bmodel.dirty)
++        return;
++    if (!force && TIME_BEFORE(current_tick,
++                              yp3_bmodel_last_save_tick + YP3_BATT_SAVE_INTERVAL_TICKS))
++        return;
++
++    uint8_t buf[BATT_MODEL_SERIAL_BYTES];
++    size_t n = batt_model_serialize(&yp3_bmodel, buf);
++    int fd = open(YP3_BATT_MODEL_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++    if (fd >= 0) {
++        if (write(fd, buf, n) == (ssize_t)n) {
++            yp3_bmodel.dirty = false;
++            yp3_bmodel_last_save_tick = current_tick;
++        }
++        close(fd);
++    }
++}
++
+ /* Clear the ROM recovery reason (7, armed at boot by the recovery
+  * watchdog) so the next start, after a reset or a power-on, goes to the
+  * firmware (same operation as yp3dev `boot`). High bits first, so stopping
+diff --git a/lib/skin_parser/tag_table.c b/lib/skin_parser/tag_table.c
+index 0aeed155..92535782 100644
+--- a/lib/skin_parser/tag_table.c
++++ b/lib/skin_parser/tag_table.c
+@@ -158,6 +158,7 @@ static const struct tag_info legal_tags[] =
+     TAG(SKIN_TOKEN_PLAYER_PROGRESSBAR,    "pf", "", SKIN_REFRESH_DYNAMIC|SKIN_REFRESH_PLAYER_PROGRESS),
+     TAG(SKIN_TOKEN_PROGRESSBAR,           "pb" , BAR_PARAMS, SKIN_REFRESH_PLAYER_PROGRESS),
+     TAG(SKIN_TOKEN_VOLUME,                "pv" , BAR_PARAMS, SKIN_REFRESH_DYNAMIC),
++    TAG(SKIN_TOKEN_VOLUME_PERCENT,        "vp" , "", SKIN_REFRESH_DYNAMIC),
+     TAG(SKIN_TOKEN_TRACK_ELAPSED_PERCENT, "px", "", SKIN_REFRESH_DYNAMIC),
+     TAG(SKIN_TOKEN_TRACK_TIME_ELAPSED,    "pc", "", SKIN_REFRESH_DYNAMIC),
+     TAG(SKIN_TOKEN_TRACK_TIME_REMAINING,  "pr", "", SKIN_REFRESH_DYNAMIC),
+diff --git a/lib/skin_parser/tag_table.h b/lib/skin_parser/tag_table.h
+index de973dd3..6aa898f6 100644
+--- a/lib/skin_parser/tag_table.h
++++ b/lib/skin_parser/tag_table.h
+@@ -254,6 +254,7 @@ enum skin_token_type {
+     /* Volume level */
+     SKIN_TOKEN_VOLUME,
+     SKIN_TOKEN_VOLUMEBAR,
++    SKIN_TOKEN_VOLUME_PERCENT,
+     /* hold */
+     SKIN_TOKEN_MAIN_HOLD,
+     SKIN_TOKEN_REMOTE_HOLD,
+diff --git a/wps/cabbiev2.128x160x16.yp3.wps b/wps/cabbiev2.128x160x16.yp3.wps
+index 1940822e..dc0141b7 100644
+--- a/wps/cabbiev2.128x160x16.yp3.wps
++++ b/wps/cabbiev2.128x160x16.yp3.wps
+@@ -13,28 +13,20 @@
+ %xl(F,playmode-176x132x16.bmp,0,0,5)
+ 
+ #Image Viewports
+-#Hold Image
+-%V(9,142,13,10,1)
+-%?mh<%xd(Aa)|%xd(Ab)>
+-
+-#Battery Level (numeric)
+-%V(23,143,25,10,0)
+-%ac%?bc<+%bl%%|%bl%%>
+-
+-#Volume Image
+-%V(48,143,13,9,1)
+-%?pv<%xd(Ca)|%xd(Cb)|%xd(Cc)|%xd(Cd)|%xd(Ce)|%xd(Cf)|%xd(Cg)|%xd(Ch)|%xd(Ci)|%xd(Cj)>
++#Battery ETA/Percent + Perceptual Volume (YP3: B<pct|NNhKm>[+] V<0-100>)
++%V(2,143,72,10,0)
++%alB%?bc<%bl%%+|%?bp<%bl%%|%bt>> V%vp
+ 
+ #Shuffle Image
+-%V(72,143,15,8,1)
++%V(76,143,15,8,1)
+ %?ps<%xd(D)>
+ 
+ #Repeat Image
+-%V(90,140,11,15,1)
++%V(91,140,11,15,1)
+ %?mm<|%xd(Ea)|%xd(Eb)|%xd(Ec)|%xd(Ed)>
+ 
+ #Playmode Image
+-%V(106,141,10,11,1)
++%V(104,141,10,11,1)
+ %?mp<%xd(Fa)|%xd(Fb)|%xd(Fc)|%xd(Fd)|%xd(Fe)>
+ 
+ #Bluetooth, in the row of status icons (YP3 only: this file, see wpsbuild.pl)
