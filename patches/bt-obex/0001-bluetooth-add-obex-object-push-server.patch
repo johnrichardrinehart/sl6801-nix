@@ -47,43 +47,97 @@ index f48a04b..bddc41f 100644
      } else if ((a->pending == AV_DISCOVER || a->pending == AV_GET_CAPS) &&
                 a->retries < SIG_RETRIES) {
          /* a query changes nothing: ask again (at the range edge a DISCOVER
+diff --git a/firmware/bluetooth/bt.c b/firmware/bluetooth/bt.c
+index 96d5ef0..31fab23 100644
+--- a/firmware/bluetooth/bt.c
++++ b/firmware/bluetooth/bt.c
+@@ -421,6 +421,7 @@ static bool handle_usb(const struct queue_event *ev)
+ {
+     if (ev->id == SYS_USB_CONNECTED) {
+         bt->usb = true;
++        obex_usb_connected();
+         usb_acknowledge(SYS_USB_CONNECTED_ACK, ev->data);
+     } else if (ev->id == SYS_USB_DISCONNECTED) {
+         bt->usb = false;
 diff --git a/firmware/bluetooth/bt.h b/firmware/bluetooth/bt.h
-index 56f224b..1f3986a 100644
+index 56f224b..61686dc 100644
 --- a/firmware/bluetooth/bt.h
 +++ b/firmware/bluetooth/bt.h
-@@ -236,6 +236,31 @@ struct hfp {
+@@ -49,8 +49,13 @@
+ #include "bt_sbc.h"
+ 
+ #define BT_STACK_SIZE   2560    /* thread stack, bytes */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define BT_RX_RING      16384   /* received H4 packets; holds full OBEX window */
++#define BT_MTU          1021    /* fits one 3-DH5 EDR baseband packet */
++#else
+ #define BT_RX_RING      2048    /* received H4 packets */
+ #define BT_MTU          672     /* our receive MTU on every channel */
++#endif
+ 
+ /* Header sizes; BT_HDR is all of them, in front of an L2CAP payload */
+ #define H4_HDR          1       /* packet indicator (BT_H4_*) */
+@@ -236,6 +241,59 @@ struct hfp {
      char line[HFP_LINE_MAX];
  };
  
 +#ifdef HAVE_BLUETOOTH_OBEX
 +/* OBEX Object Push server (obex.c) */
 +#define OBEX_OPP_CHANNEL    2       /* our RFCOMM server channel (SDP record) */
-+#define OBEX_MAX_PACKET     1024    /* advertised Max OBEX Packet Length */
++#define OBEX_RFCOMM_MTU     1011    /* 1011 + 6 RFCOMM + 4 L2CAP = 1021 (3-DH5) */
++#define OBEX_RX_CREDITS     14      /* frames in flight (< BT_RX_RING) */
++#define OBEX_MAX_PACKET     0xfffe  /* advertised Max OBEX Packet Length */
++#define OBEX_WBUF_SIZE      16384   /* 16 KiB FAT32 multi-block write slot */
++#define OBEX_WBUF_SLOTS     3       /* 48 KiB async SD write queue */
++#define OBEX_IO_STACK       2048    /* background SD writer thread stack */
++#define OBEX_HBUF_SIZE      256     /* scratch for CONNECT, NAME, LENGTH */
 +#define OBEX_NAME_MAX       96      /* sanitized UTF-8 basename + NUL */
 +#define OBEX_PATH_MAX       144     /* /Music/Bluetooth/<name>.part + NUL */
++struct obex_wslot {
++    uint16_t len;
++    uint8_t data[OBEX_WBUF_SIZE];
++};
 +struct bt_obex {
 +    bool ch_open;                   /* RFCOMM OBEX channel is up */
 +    bool connected;                 /* OBEX CONNECT completed */
 +    bool receiving;                 /* PUT in progress */
++    bool boosted;                   /* cpu_boost(true) held for transfer */
++    bool has_body;                  /* current PUT packet carried BODY/EOB */
++    bool slot_held;                 /* bt_thread owns wslots[q_head % SLOTS] */
++    volatile bool io_stop;          /* ask io_thread to exit */
++    volatile bool io_sync_req;      /* ask io_thread to signal io_done */
++    volatile bool io_err;           /* background SD write() failed */
++    uint8_t state;                  /* OBX_* streaming parser state */
++    uint8_t op;                     /* current OBEX request opcode */
++    uint8_t hdr_id;                 /* current PUT header identifier */
++    uint8_t drain_rsp;              /* response sent once OBX_DRAIN finishes */
 +    int fd;                         /* open temporary file, -1 if none */
++    unsigned int io_thread;         /* background SD writer thread ID */
++    struct semaphore io_free;       /* free slots available to bt_thread */
++    struct semaphore io_full;       /* queued slots / sync wakeups */
++    struct semaphore io_done;       /* signaled once io_thread drains queue */
 +    uint16_t peer_max;              /* peer's max OBEX packet length */
-+    uint16_t rx_len;                /* bytes collected in rx[] */
-+    uint16_t rx_want;               /* total OBEX packet length from header */
-+    uint16_t rx_drop;               /* trailing bytes to discard on oversized pkt */
++    uint16_t pkt_rem;               /* unread bytes left in OBEX packet */
++    uint16_t hdr_rem;               /* unread bytes left in current header */
++    uint16_t hbuf_len;              /* bytes stored in hbuf[] */
++    volatile uint32_t q_head;       /* monotonic slots submitted */
++    volatile uint32_t q_tail;       /* monotonic slots written */
 +    uint32_t obj_length;            /* LENGTH header if sent, else 0 */
-+    uint32_t bytes_written;         /* bytes written to current file */
++    uint32_t bytes_written;         /* bytes received for current file */
 +    uint32_t files_received;        /* completed transfers since power-on */
 +    char tmp_path[OBEX_PATH_MAX];   /* temporary .part file path */
 +    char final_path[OBEX_PATH_MAX]; /* destination path on commit */
 +    char last_name[OBEX_NAME_MAX];  /* last completed filename */
-+    uint8_t rx[OBEX_MAX_PACKET];    /* OBEX packet reassembly buffer */
++    uint8_t hbuf[OBEX_HBUF_SIZE];   /* header scratch buffer */
++    struct obex_wslot wslots[OBEX_WBUF_SLOTS];
++    long io_stack[OBEX_IO_STACK / sizeof(long)];
 +};
 +#endif
 +
  /* HID host (hid.c): the input device's channels and the keys it holds
   * (K_* bits) */
  struct hid {
-@@ -315,6 +340,9 @@ struct bt_state {
+@@ -315,6 +373,9 @@ struct bt_state {
      struct avrcp avrcp;
      struct rfcomm rfcomm;
      struct hfp hfp;
@@ -93,18 +147,21 @@ index 56f224b..1f3986a 100644
  #ifdef HAVE_BLUETOOTH_HID
      struct hid hid;
  #endif
-@@ -414,6 +442,16 @@ void hfp_open(void);
+@@ -414,6 +475,19 @@ void hfp_open(void);
  void hfp_rx(const uint8_t *p, size_t len);
  void hfp_closed(void);
  
 +/* obex.c */
 +#ifdef HAVE_BLUETOOTH_OBEX
++void hci_qos_fast(void);
 +void obex_open(void);
 +void obex_rx(const uint8_t *p, size_t len);
 +void obex_closed(void);
 +bool obex_active(void);
++void obex_usb_connected(void);
 +#else
 +#define obex_active()       false
++#define obex_usb_connected() ((void)0)
 +#endif
 +
  /* hid.c */
@@ -131,10 +188,22 @@ index 2124e42..67c60fd 100644
      if (s->hid.ctrl || s->hid.intr)
          line("HID: %s, keys %04x", s->hid.up ? "up" : "opening",
 diff --git a/firmware/bluetooth/hci.c b/firmware/bluetooth/hci.c
-index f1ac816..1e20c16 100644
+index f1ac816..26c6aa7 100644
 --- a/firmware/bluetooth/hci.c
 +++ b/firmware/bluetooth/hci.c
-@@ -101,6 +101,9 @@
+@@ -35,6 +35,11 @@
+ #define OP_PASSKEY_NEG_REPLY    0x042f
+ /* Link Policy */
+ #define OP_WRITE_LINK_POLICY    0x080f  /* Write_Default_Link_Policy_Settings */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define OP_QOS_SETUP            0x0807  /* QoS_Setup */
++#define QOS_SERVICE_BEST_EFFORT 0x01
++#define QOS_LATENCY_US          3750u   /* 6 baseband slots (1x 3-DH5 + ACK) */
++#endif
+ /* Controller & Baseband */
+ #define OP_SET_EVENT_MASK       0x0c01
+ #define OP_RESET                0x0c03
+@@ -101,6 +106,9 @@
  /* Parameter values */
  #define SCAN_ENABLE_NONE        0x00
  #define SCAN_ENABLE_PAGE        0x02    /* page scan only: not discoverable */
@@ -144,7 +213,7 @@ index f1ac816..1e20c16 100644
  #define SSP_MODE_ON             0x01
  #define INQUIRY_MODE_EIR        0x02    /* EIR results: names without paging */
  #define PAGE_TIMEOUT            0x2000  /* x 0.625 ms: 5.12 s */
-@@ -146,7 +149,11 @@
+@@ -146,7 +154,11 @@
  #else
  #define LOCAL_NAME      "Rockbox " MODEL_NAME
  #endif
@@ -156,7 +225,7 @@ index f1ac816..1e20c16 100644
  
  /* Driver context: credits come back without waiting for the thread.
   * p is the H4 packet: [BT_H4_EVT][code][parameter length][parameters].
-@@ -370,7 +377,11 @@ void hci_acl(const uint8_t *p, size_t len)
+@@ -370,7 +382,11 @@ void hci_acl(const uint8_t *p, size_t len)
   * every 0.6 s), and one link is all we take: connectable only without one */
  static void set_connectable(bool on)
  {
@@ -168,19 +237,46 @@ index f1ac816..1e20c16 100644
      hci_cmd(OP_WRITE_SCAN_ENABLE, &p, 1);
  }
  
+@@ -628,6 +644,25 @@ void hci_disconnect(void)
+     disconnect(ERR_USER_TERMINATED);
+ }
+ 
++#ifdef HAVE_BLUETOOTH_OBEX
++/* Request a 6-slot (3.75 ms) T_POLL interval on the active ACL link so
++ * bulk OBEX reception runs at continuous 3-DH5 slots instead of pausing
++ * on the default 25 ms (40-slot) poll interval. */
++void hci_qos_fast(void)
++{
++    struct bt_link *l = &bt->link;
++    if (l->state != LINK_UP)
++        return;
++    uint8_t p[20];
++    memset(p, 0, sizeof p);
++    put_le16(p, l->handle);
++    p[3] = QOS_SERVICE_BEST_EFFORT;
++    put_le32(p + 12, QOS_LATENCY_US);
++    put_le32(p + 16, 0xffffffffu);
++    hci_cmd(OP_QOS_SETUP, p, sizeof p);
++}
++#endif
++
+ /* A link whose remote stopped answering is lost as by a supervision
+  * timeout, which may come later (the headset's, as central: 20 s) */
+ void hci_drop_silent(void)
 diff --git a/firmware/bluetooth/obex.c b/firmware/bluetooth/obex.c
 new file mode 100644
-index 0000000..2bf99d5
+index 0000000..6bef235
 --- /dev/null
 +++ b/firmware/bluetooth/obex.c
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,815 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* OBEX Object Push Profile (IrOBEX 1.2 / OPP 1.2) server over RFCOMM.
 + *
 + * Accepts inbound OBEX CONNECT, PUT (single or multi-packet), ABORT and
-+ * DISCONNECT on OBEX_OPP_CHANNEL. Incoming objects stream to a temporary
-+ * file under OBEX_INBOX_DIR and are renamed into place on PUT_FINAL so
-+ * aborted or dropped links never leave corrupt tracks in the library.
++ * DISCONNECT on OBEX_OPP_CHANNEL. Incoming BODY and END_OF_BODY payloads
++ * stream into a 3x16 KiB ring queue drained by a lower-priority background
++ * writer thread (obex_io_thread), so bt_thread never stalls on SD card
++ * multi-block writes or flash erase pauses.
 + *
 + * All state lives in bt->obex (allocated with struct bt_state); no heap
 + * allocations occur during transfer. */
@@ -235,7 +331,165 @@ index 0000000..2bf99d5
 +
 +#define OBEX_HDR_LEN        3
 +#define OBEX_CONNECT_LEN    7
++#define OBEX_CONNECT_FIXED  4       /* version, flags, max_pkt[2] */
 +#define OBEX_MIN_MTU        255
++
++enum {
++    OBX_PKT_HDR = 0,
++    OBX_CONNECT_HDR,
++    OBX_HDR_ID,
++    OBX_HDR_LEN,
++    OBX_HDR_VAL,
++    OBX_HDR_SKIP,
++    OBX_BODY_STREAM,
++    OBX_DRAIN,
++};
++
++static bool write_all(int fd, const uint8_t *p, size_t len)
++{
++    while (len) {
++        ssize_t w = write(fd, p, len);
++        if (w <= 0)
++            return false;
++        p += (size_t)w;
++        len -= (size_t)w;
++    }
++    return true;
++}
++
++static void set_boost(struct bt_obex *o, bool on)
++{
++    if (o->boosted == on)
++        return;
++    o->boosted = on;
++#if defined(HAVE_ADJUSTABLE_CPU_FREQ) && !defined(OBEX_HOST_TEST)
++    cpu_boost(on);
++#endif
++}
++
++/* Background SD writer: drains queued 16 KiB slots at PRIORITY_BACKGROUND so
++ * bt_thread (PRIORITY_SYSTEM) keeps pulling RFCOMM frames and issuing credits
++ * and CONTINUE responses without waiting for SD card programming. */
++static void obex_io_thread(void)
++{
++    struct bt_obex *o = &bt->obex;
++    for (;;) {
++        semaphore_wait(&o->io_full, TIMEOUT_BLOCK);
++        for (;;) {
++            while (o->q_tail != o->q_head) {
++                __sync_synchronize();
++                struct obex_wslot *s = &o->wslots[o->q_tail % OBEX_WBUF_SLOTS];
++                if (!o->io_err && o->fd >= 0 && s->len) {
++                    if (!write_all(o->fd, s->data, s->len))
++                        o->io_err = true;
++                }
++                __sync_synchronize();
++                o->q_tail++;
++                __sync_synchronize();
++                semaphore_release(&o->io_free);
++            }
++            if (!o->io_sync_req)
++                break;
++            /* Re-check queue after observing io_sync_req in case bt_thread
++             * submitted a final slot just before setting io_sync_req. */
++            __sync_synchronize();
++            if (o->q_tail != o->q_head)
++                continue;
++            o->io_sync_req = false;
++            __sync_synchronize();
++            semaphore_release(&o->io_done);
++            break;
++        }
++        if (o->io_stop && o->q_tail == o->q_head)
++            break;
++    }
++}
++
++static void io_start(struct bt_obex *o)
++{
++    if (o->io_thread)
++        return;
++    o->io_stop = false;
++    o->io_sync_req = false;
++    o->io_err = false;
++    o->q_head = 0;
++    o->q_tail = 0;
++    o->slot_held = false;
++    semaphore_init(&o->io_free, OBEX_WBUF_SLOTS, OBEX_WBUF_SLOTS);
++    semaphore_init(&o->io_full, OBEX_WBUF_SLOTS + 2, 0);
++    semaphore_init(&o->io_done, 1, 0);
++    o->io_thread = create_thread(obex_io_thread, o->io_stack,
++                                 sizeof o->io_stack, 0,
++                                 "obex_io" IF_PRIO(, PRIORITY_BACKGROUND)
++                                 IF_COP(, CPU));
++}
++
++static void io_release_held(struct bt_obex *o)
++{
++    if (!o->slot_held)
++        return;
++    o->slot_held = false;
++    semaphore_release(&o->io_free);
++}
++
++static void io_drain_sync(struct bt_obex *o)
++{
++    if (!o->io_thread)
++        return;
++    __sync_synchronize();
++    o->io_sync_req = true;
++    __sync_synchronize();
++    semaphore_release(&o->io_full);
++    semaphore_wait(&o->io_done, TIMEOUT_BLOCK);
++}
++
++static void io_stop(struct bt_obex *o)
++{
++    if (!o->io_thread)
++        return;
++    io_release_held(o);
++    __sync_synchronize();
++    o->io_stop = true;
++    __sync_synchronize();
++    semaphore_release(&o->io_full);
++    thread_wait(o->io_thread);
++    o->io_thread = 0;
++}
++
++static struct obex_wslot *io_acquire_slot(struct bt_obex *o)
++{
++    if (!o->slot_held) {
++        semaphore_wait(&o->io_free, TIMEOUT_BLOCK);
++        o->slot_held = true;
++        o->wslots[o->q_head % OBEX_WBUF_SLOTS].len = 0;
++    }
++    return &o->wslots[o->q_head % OBEX_WBUF_SLOTS];
++}
++
++static bool io_submit_slot(struct bt_obex *o)
++{
++    if (!o->slot_held)
++        return !o->io_err;
++    struct obex_wslot *s = &o->wslots[o->q_head % OBEX_WBUF_SLOTS];
++    o->slot_held = false;
++    if (!s->len) {
++        semaphore_release(&o->io_free);
++        return !o->io_err;
++    }
++    if (!o->io_thread) {
++        /* Fallback if thread creation failed */
++        bool ok = !o->io_err && o->fd >= 0 && write_all(o->fd, s->data, s->len);
++        if (!ok)
++            o->io_err = true;
++        semaphore_release(&o->io_free);
++        return ok;
++    }
++    __sync_synchronize();
++    o->q_head++;
++    __sync_synchronize();
++    semaphore_release(&o->io_full);
++    return !o->io_err;
++}
 +
 +static void send_rsp(uint8_t code)
 +{
@@ -258,6 +512,14 @@ index 0000000..2bf99d5
 +
 +static void abort_transfer(struct bt_obex *o)
 +{
++    /* Ask writer thread to skip any remaining queued writes and drain before
++     * touching fd or deleting tmp_path. */
++    o->io_err = true;
++    io_release_held(o);
++    io_drain_sync(o);
++    o->io_err = false;
++
++    set_boost(o, false);
 +    if (o->fd >= 0) {
 +        close(o->fd);
 +        o->fd = -1;
@@ -268,8 +530,21 @@ index 0000000..2bf99d5
 +    }
 +    o->final_path[0] = '\0';
 +    o->receiving = false;
++    o->has_body = false;
 +    o->obj_length = 0;
 +    o->bytes_written = 0;
++}
++
++static void reset_parser(struct bt_obex *o)
++{
++    o->state = OBX_PKT_HDR;
++    o->op = 0;
++    o->hdr_id = 0;
++    o->drain_rsp = 0;
++    o->pkt_rem = 0;
++    o->hdr_rem = 0;
++    o->hbuf_len = 0;
++    o->has_body = false;
 +}
 +
 +static bool is_bad_fat_char(uint8_t c)
@@ -400,131 +675,96 @@ index 0000000..2bf99d5
 +    return true;
 +}
 +
-+static bool write_all(int fd, const uint8_t *p, size_t len)
++static void start_drain(struct bt_obex *o, uint8_t rsp)
 +{
-+    while (len) {
-+        ssize_t w = write(fd, p, len);
-+        if (w <= 0)
-+            return false;
-+        p += (size_t)w;
-+        len -= (size_t)w;
-+    }
-+    return true;
++    o->state = OBX_DRAIN;
++    o->drain_rsp = rsp;
++    o->hdr_rem = 0;
++    o->hbuf_len = 0;
 +}
 +
-+static void handle_connect(struct bt_obex *o, const uint8_t *pkt, size_t len)
-+{
-+    if (len < OBEX_CONNECT_LEN) {
-+        send_rsp(OBEX_RSP_BAD_REQ);
-+        return;
-+    }
-+    abort_transfer(o);
-+    uint16_t peer_max = get_be16(pkt + 5);
-+    o->peer_max = peer_max < OBEX_MIN_MTU ? OBEX_MIN_MTU : peer_max;
-+    o->connected = true;
-+    logf("bt: obex connect (peer mtu %u)", o->peer_max);
-+    send_connect_rsp(OBEX_RSP_SUCCESS);
-+}
-+
-+static void handle_disconnect(struct bt_obex *o)
++static void fail_put(struct bt_obex *o, uint8_t rsp)
 +{
 +    abort_transfer(o);
-+    o->connected = false;
-+    logf("bt: obex disconnect");
-+    send_rsp(OBEX_RSP_SUCCESS);
++    start_drain(o, rsp);
 +}
 +
-+static void handle_abort(struct bt_obex *o)
++static void finish_drain(struct bt_obex *o)
 +{
-+    abort_transfer(o);
-+    logf("bt: obex abort");
-+    send_rsp(OBEX_RSP_SUCCESS);
-+}
++    uint8_t op = o->op;
++    uint8_t rsp = o->drain_rsp;
++    reset_parser(o);
 +
-+static void handle_put(struct bt_obex *o, uint8_t op, const uint8_t *pkt,
-+                       size_t len)
-+{
-+    if (!o->connected) {
-+        send_rsp(OBEX_RSP_BAD_REQ);
++    if (!rsp)
 +        return;
-+    }
-+    if (bt->usb) {
-+        abort_transfer(o);
-+        send_rsp(OBEX_RSP_UNAVAIL);
-+        return;
-+    }
-+
-+    size_t off = OBEX_HDR_LEN;
-+    bool has_body = false;
-+
-+    while (off < len) {
-+        uint8_t id = pkt[off];
-+        uint8_t enc = id & HDR_ENC_MASK;
-+        size_t hlen;
-+        const uint8_t *val;
-+        size_t vlen;
-+
-+        if (enc == HDR_ENC_UNICODE || enc == HDR_ENC_BYTES) {
-+            if (off + OBEX_HDR_LEN > len)
-+                goto bad_req;
-+            hlen = get_be16(pkt + off + 1);
-+            if (hlen < OBEX_HDR_LEN || off + hlen > len)
-+                goto bad_req;
-+            val = pkt + off + OBEX_HDR_LEN;
-+            vlen = hlen - OBEX_HDR_LEN;
-+        } else if (enc == HDR_ENC_BYTE1) {
-+            if (off + 2 > len)
-+                goto bad_req;
-+            hlen = 2;
-+            val = pkt + off + 1;
-+            vlen = 1;
-+        } else {
-+            if (off + 5 > len)
-+                goto bad_req;
-+            hlen = 5;
-+            val = pkt + off + 1;
-+            vlen = 4;
++    if (rsp == OBEX_RSP_SUCCESS) {
++        if (op == OBEX_OP_CONNECT) {
++            send_connect_rsp(OBEX_RSP_SUCCESS);
++            return;
 +        }
-+
-+        if (id == HDR_NAME && !o->receiving) {
-+            char name[OBEX_NAME_MAX];
-+            sanitize_utf16_name(val, vlen, name, sizeof name);
-+            if (!choose_final_path(name, o->final_path, sizeof o->final_path))
-+                goto server_err;
-+            logf("bt: obex put \"%s\"", name);
-+        } else if (id == HDR_LENGTH) {
-+            o->obj_length = get_be32(val);
-+        } else if (id == HDR_BODY || id == HDR_END_OF_BODY) {
-+            has_body = true;
-+            o->receiving = true;
-+            if (!ensure_open_file(o))
-+                goto server_err;
-+            if (vlen && !write_all(o->fd, val, vlen))
-+                goto server_err;
-+            o->bytes_written += (uint32_t)vlen;
++        if (op == OBEX_OP_DISCONNECT) {
++            abort_transfer(o);
++            o->connected = false;
++            logf("bt: obex disconnect");
++            send_rsp(OBEX_RSP_SUCCESS);
++            return;
 +        }
-+        off += hlen;
++        if (op == OBEX_OP_ABORT) {
++            abort_transfer(o);
++            logf("bt: obex abort");
++            send_rsp(OBEX_RSP_SUCCESS);
++            return;
++        }
 +    }
++    send_rsp(rsp);
++}
++
++static void finish_put_packet(struct bt_obex *o)
++{
++    uint8_t op = o->op;
++    bool has_body = o->has_body;
++    reset_parser(o);
 +
 +    if (op == OBEX_OP_PUT_FINAL) {
 +        if (!has_body && o->fd < 0) {
 +            /* Zero-byte file PUT_FINAL without a BODY header */
 +            o->receiving = true;
-+            if (!ensure_open_file(o))
-+                goto server_err;
++            if (!ensure_open_file(o)) {
++                abort_transfer(o);
++                send_rsp(OBEX_RSP_SERVER_ERR);
++                return;
++            }
++        }
++        if (!io_submit_slot(o)) {
++            abort_transfer(o);
++            send_rsp(OBEX_RSP_SERVER_ERR);
++            return;
++        }
++        io_drain_sync(o);
++        if (o->io_err) {
++            abort_transfer(o);
++            send_rsp(OBEX_RSP_SERVER_ERR);
++            return;
 +        }
 +        int fd = o->fd;
 +        o->fd = -1;
-+        if (close(fd) != 0)
-+            goto server_err;
-+        if (rename(o->tmp_path, o->final_path) != 0)
-+            goto server_err;
++        if (close(fd) != 0) {
++            abort_transfer(o);
++            send_rsp(OBEX_RSP_SERVER_ERR);
++            return;
++        }
++        if (rename(o->tmp_path, o->final_path) != 0) {
++            abort_transfer(o);
++            send_rsp(OBEX_RSP_SERVER_ERR);
++            return;
++        }
 +        const char *base = strrchr(o->final_path, '/');
 +        if (base)
 +            strlcpy(o->last_name, base + 1, sizeof o->last_name);
 +        o->tmp_path[0] = '\0';
 +        o->final_path[0] = '\0';
 +        o->receiving = false;
++        set_boost(o, false);
 +        o->files_received++;
 +        logf("bt: obex saved %s (%lu B)", o->last_name,
 +             (unsigned long)o->bytes_written);
@@ -534,41 +774,29 @@ index 0000000..2bf99d5
 +        return;
 +    }
 +
++    if (o->io_err) {
++        abort_transfer(o);
++        send_rsp(OBEX_RSP_SERVER_ERR);
++        return;
++    }
 +    o->receiving = true;
++    set_boost(o, true);
 +    send_rsp(OBEX_RSP_CONTINUE);
-+    return;
-+
-+bad_req:
-+    abort_transfer(o);
-+    send_rsp(OBEX_RSP_BAD_REQ);
-+    return;
-+
-+server_err:
-+    abort_transfer(o);
-+    send_rsp(OBEX_RSP_SERVER_ERR);
 +}
 +
-+static void dispatch_packet(struct bt_obex *o, const uint8_t *pkt, size_t len)
++static bool commit_header_val(struct bt_obex *o)
 +{
-+    uint8_t op = pkt[0];
-+    switch (op) {
-+    case OBEX_OP_CONNECT:
-+        handle_connect(o, pkt, len);
-+        break;
-+    case OBEX_OP_DISCONNECT:
-+        handle_disconnect(o);
-+        break;
-+    case OBEX_OP_ABORT:
-+        handle_abort(o);
-+        break;
-+    case OBEX_OP_PUT:
-+    case OBEX_OP_PUT_FINAL:
-+        handle_put(o, op, pkt, len);
-+        break;
-+    default:
-+        send_rsp(OBEX_RSP_NOT_IMPL);
-+        break;
++    if (o->hdr_id == HDR_NAME && !o->receiving) {
++        char name[OBEX_NAME_MAX];
++        sanitize_utf16_name(o->hbuf, o->hbuf_len, name, sizeof name);
++        if (!choose_final_path(name, o->final_path, sizeof o->final_path))
++            return false;
++        logf("bt: obex put \"%s\"", name);
++    } else if (o->hdr_id == HDR_LENGTH && o->hbuf_len == 4) {
++        o->obj_length = get_be32(o->hbuf);
 +    }
++    o->hbuf_len = 0;
++    return true;
 +}
 +
 +void obex_open(void)
@@ -578,14 +806,19 @@ index 0000000..2bf99d5
 +    char prev_name[OBEX_NAME_MAX];
 +    memcpy(prev_name, o->last_name, sizeof prev_name);
 +
++    io_stop(o);
++    set_boost(o, false);
 +    memset(o, 0, sizeof *o);
 +    o->fd = -1;
 +    o->ch_open = true;
 +    o->files_received = prev_files;
 +    memcpy(o->last_name, prev_name, sizeof prev_name);
++    io_start(o);
 +
 +    /* Cancel pending outbound AVDTP probe for inbound phone/PC links */
 +    bt_timer(T_AVDTP, 0);
++    /* Request 3.75 ms T_POLL so bulk transfers sustain continuous 3-DH5 */
++    hci_qos_fast();
 +    logf("bt: obex channel open");
 +}
 +
@@ -593,11 +826,10 @@ index 0000000..2bf99d5
 +{
 +    struct bt_obex *o = &bt->obex;
 +    abort_transfer(o);
++    io_stop(o);
 +    o->ch_open = false;
 +    o->connected = false;
-+    o->rx_len = 0;
-+    o->rx_want = 0;
-+    o->rx_drop = 0;
++    reset_parser(o);
 +    logf("bt: obex channel closed");
 +}
 +
@@ -606,68 +838,258 @@ index 0000000..2bf99d5
 +    return bt && bt->obex.ch_open;
 +}
 +
++void obex_usb_connected(void)
++{
++    if (bt && bt->obex.ch_open)
++        abort_transfer(&bt->obex);
++}
++
 +void obex_rx(const uint8_t *p, size_t len)
 +{
 +    struct bt_obex *o = &bt->obex;
 +    if (!o->ch_open)
 +        return;
 +
-+    while (len) {
-+        if (o->rx_drop) {
-+            size_t drop = MIN(len, (size_t)o->rx_drop);
-+            o->rx_drop -= (uint16_t)drop;
-+            p += drop;
-+            len -= drop;
-+            continue;
-+        }
-+        if (o->rx_len < OBEX_HDR_LEN) {
-+            size_t need = OBEX_HDR_LEN - o->rx_len;
++    while (len || o->state == OBX_DRAIN ||
++           (o->state == OBX_HDR_ID && o->pkt_rem == 0)) {
++        switch (o->state) {
++        case OBX_PKT_HDR: {
++            size_t need = OBEX_HDR_LEN - o->hbuf_len;
 +            size_t take = MIN(len, need);
-+            memcpy(o->rx + o->rx_len, p, take);
-+            o->rx_len += (uint16_t)take;
++            memcpy(o->hbuf + o->hbuf_len, p, take);
++            o->hbuf_len += (uint16_t)take;
 +            p += take;
 +            len -= take;
-+            if (o->rx_len < OBEX_HDR_LEN)
++            if (o->hbuf_len < OBEX_HDR_LEN)
 +                return;
-+            o->rx_want = get_be16(o->rx + 1);
-+            if (o->rx_want < OBEX_HDR_LEN) {
-+                o->rx_len = 0;
-+                o->rx_want = 0;
++
++            uint8_t op = o->hbuf[0];
++            uint16_t pkt_len = get_be16(o->hbuf + 1);
++            o->hbuf_len = 0;
++
++            if (pkt_len < OBEX_HDR_LEN) {
++                reset_parser(o);
 +                abort_transfer(o);
 +                send_rsp(OBEX_RSP_BAD_REQ);
 +                return;
 +            }
-+            if (o->rx_want > OBEX_MAX_PACKET) {
-+                o->rx_drop = (uint16_t)(o->rx_want - OBEX_HDR_LEN);
-+                o->rx_len = 0;
-+                o->rx_want = 0;
++            o->op = op;
++            o->pkt_rem = (uint16_t)(pkt_len - OBEX_HDR_LEN);
++            o->has_body = false;
++
++            if (pkt_len > OBEX_MAX_PACKET) {
 +                abort_transfer(o);
 +                send_rsp(OBEX_RSP_TOO_LARGE);
-+                continue;
++                start_drain(o, 0);
++                break;
 +            }
++            switch (op) {
++            case OBEX_OP_CONNECT:
++                if (o->pkt_rem < OBEX_CONNECT_FIXED)
++                    start_drain(o, OBEX_RSP_BAD_REQ);
++                else
++                    o->state = OBX_CONNECT_HDR;
++                break;
++            case OBEX_OP_DISCONNECT:
++            case OBEX_OP_ABORT:
++                start_drain(o, OBEX_RSP_SUCCESS);
++                break;
++            case OBEX_OP_PUT:
++            case OBEX_OP_PUT_FINAL:
++                if (!o->connected) {
++                    start_drain(o, OBEX_RSP_BAD_REQ);
++                } else if (bt->usb) {
++                    abort_transfer(o);
++                    start_drain(o, OBEX_RSP_UNAVAIL);
++                } else if (o->io_err) {
++                    abort_transfer(o);
++                    start_drain(o, OBEX_RSP_SERVER_ERR);
++                } else {
++                    o->state = OBX_HDR_ID;
++                }
++                break;
++            default:
++                start_drain(o, OBEX_RSP_NOT_IMPL);
++                break;
++            }
++            break;
 +        }
 +
-+        size_t rem = o->rx_want - o->rx_len;
-+        size_t take = MIN(len, rem);
-+        memcpy(o->rx + o->rx_len, p, take);
-+        o->rx_len += (uint16_t)take;
-+        p += take;
-+        len -= take;
++        case OBX_CONNECT_HDR: {
++            size_t need = OBEX_CONNECT_FIXED - o->hbuf_len;
++            size_t take = MIN(len, need);
++            memcpy(o->hbuf + o->hbuf_len, p, take);
++            o->hbuf_len += (uint16_t)take;
++            o->pkt_rem -= (uint16_t)take;
++            p += take;
++            len -= take;
++            if (o->hbuf_len < OBEX_CONNECT_FIXED)
++                return;
 +
-+        if (o->rx_len == o->rx_want) {
-+            uint16_t pkt_len = o->rx_want;
-+            o->rx_len = 0;
-+            o->rx_want = 0;
-+            dispatch_packet(o, o->rx, pkt_len);
++            abort_transfer(o);
++            uint16_t peer_max = get_be16(o->hbuf + 2);
++            o->peer_max = peer_max < OBEX_MIN_MTU ? OBEX_MIN_MTU : peer_max;
++            o->connected = true;
++            logf("bt: obex connect (peer mtu %u)", o->peer_max);
++            start_drain(o, OBEX_RSP_SUCCESS);
++            break;
++        }
++
++        case OBX_HDR_ID: {
++            if (o->pkt_rem == 0) {
++                finish_put_packet(o);
++                break;
++            }
++            uint8_t id = *p++;
++            len--;
++            o->pkt_rem--;
++            o->hdr_id = id;
++            o->hbuf_len = 0;
++
++            uint8_t enc = id & HDR_ENC_MASK;
++            if (enc == HDR_ENC_UNICODE || enc == HDR_ENC_BYTES) {
++                if (o->pkt_rem < 2)
++                    fail_put(o, OBEX_RSP_BAD_REQ);
++                else
++                    o->state = OBX_HDR_LEN;
++            } else if (enc == HDR_ENC_BYTE1) {
++                if (o->pkt_rem < 1) {
++                    fail_put(o, OBEX_RSP_BAD_REQ);
++                } else {
++                    o->hdr_rem = 1;
++                    o->state = OBX_HDR_SKIP;
++                }
++            } else {
++                if (o->pkt_rem < 4) {
++                    fail_put(o, OBEX_RSP_BAD_REQ);
++                } else {
++                    o->hdr_rem = 4;
++                    o->state = id == HDR_LENGTH ? OBX_HDR_VAL : OBX_HDR_SKIP;
++                }
++            }
++            break;
++        }
++
++        case OBX_HDR_LEN: {
++            size_t need = 2 - o->hbuf_len;
++            size_t take = MIN(len, need);
++            memcpy(o->hbuf + o->hbuf_len, p, take);
++            o->hbuf_len += (uint16_t)take;
++            o->pkt_rem -= (uint16_t)take;
++            p += take;
++            len -= take;
++            if (o->hbuf_len < 2)
++                return;
++
++            uint16_t hlen = get_be16(o->hbuf);
++            o->hbuf_len = 0;
++            if (hlen < OBEX_HDR_LEN || (uint16_t)(hlen - OBEX_HDR_LEN) > o->pkt_rem) {
++                fail_put(o, OBEX_RSP_BAD_REQ);
++                break;
++            }
++            o->hdr_rem = (uint16_t)(hlen - OBEX_HDR_LEN);
++
++            if (o->hdr_id == HDR_BODY || o->hdr_id == HDR_END_OF_BODY) {
++                o->has_body = true;
++                o->receiving = true;
++                set_boost(o, true);
++                if (!ensure_open_file(o)) {
++                    fail_put(o, OBEX_RSP_SERVER_ERR);
++                    break;
++                }
++                o->state = o->hdr_rem ? OBX_BODY_STREAM : OBX_HDR_ID;
++            } else if (o->hdr_id == HDR_NAME && !o->receiving) {
++                if (o->hdr_rem == 0) {
++                    if (!commit_header_val(o)) {
++                        fail_put(o, OBEX_RSP_SERVER_ERR);
++                        break;
++                    }
++                    o->state = OBX_HDR_ID;
++                } else {
++                    o->state = OBX_HDR_VAL;
++                }
++            } else {
++                o->state = o->hdr_rem ? OBX_HDR_SKIP : OBX_HDR_ID;
++            }
++            break;
++        }
++
++        case OBX_HDR_VAL: {
++            size_t take = MIN(len, (size_t)o->hdr_rem);
++            if (o->hbuf_len < OBEX_HBUF_SIZE) {
++                size_t keep = MIN(take, (size_t)(OBEX_HBUF_SIZE - o->hbuf_len));
++                memcpy(o->hbuf + o->hbuf_len, p, keep);
++                o->hbuf_len += (uint16_t)keep;
++            }
++            p += take;
++            len -= take;
++            o->hdr_rem -= (uint16_t)take;
++            o->pkt_rem -= (uint16_t)take;
++            if (o->hdr_rem == 0) {
++                if (!commit_header_val(o)) {
++                    fail_put(o, OBEX_RSP_SERVER_ERR);
++                    break;
++                }
++                o->state = OBX_HDR_ID;
++            }
++            break;
++        }
++
++        case OBX_HDR_SKIP: {
++            size_t skip = MIN(len, (size_t)o->hdr_rem);
++            p += skip;
++            len -= skip;
++            o->hdr_rem -= (uint16_t)skip;
++            o->pkt_rem -= (uint16_t)skip;
++            if (o->hdr_rem == 0)
++                o->state = OBX_HDR_ID;
++            break;
++        }
++
++        case OBX_BODY_STREAM: {
++            struct obex_wslot *slot = io_acquire_slot(o);
++            size_t space = OBEX_WBUF_SIZE - slot->len;
++            size_t take = MIN(len, MIN((size_t)o->hdr_rem, space));
++            memcpy(slot->data + slot->len, p, take);
++            slot->len += (uint16_t)take;
++            p += take;
++            len -= take;
++            o->hdr_rem -= (uint16_t)take;
++            o->pkt_rem -= (uint16_t)take;
++            o->bytes_written += (uint32_t)take;
++            if (slot->len == OBEX_WBUF_SIZE && !io_submit_slot(o)) {
++                fail_put(o, OBEX_RSP_SERVER_ERR);
++                break;
++            }
++            if (o->hdr_rem == 0)
++                o->state = OBX_HDR_ID;
++            break;
++        }
++
++        case OBX_DRAIN: {
++            if (o->pkt_rem == 0) {
++                finish_drain(o);
++                break;
++            }
++            if (!len)
++                return;
++            size_t drop = MIN(len, (size_t)o->pkt_rem);
++            p += drop;
++            len -= drop;
++            o->pkt_rem -= (uint16_t)drop;
++            if (o->pkt_rem == 0)
++                finish_drain(o);
++            break;
++        }
 +        }
 +    }
 +}
 diff --git a/firmware/bluetooth/rfcomm.c b/firmware/bluetooth/rfcomm.c
-index c5782c3..eb6d55e 100644
+index c5782c3..0afbe90 100644
 --- a/firmware/bluetooth/rfcomm.c
 +++ b/firmware/bluetooth/rfcomm.c
-@@ -182,14 +182,32 @@ static void msc_send(void)
-     mcc_send(MCC_MSC, true, MSC_LEN);
+@@ -100,6 +100,41 @@ uint8_t *rfcomm_data(void)
+     return bt->tx + BT_HDR + HDR_MAX;
  }
  
 +/* True when the active inbound DLC is our OBEX Object Push server channel */
@@ -682,14 +1104,88 @@ index c5782c3..eb6d55e 100644
 +#endif
 +}
 +
++static uint16_t rx_mtu_limit(const struct rfcomm *r, uint8_t dlci)
++{
++#ifdef HAVE_BLUETOOTH_OBEX
++    if (is_obex_dlci(r, dlci))
++        return OBEX_RFCOMM_MTU;
++#else
++    (void)r;
++    (void)dlci;
++#endif
++    return OUR_MTU;
++}
++
++static uint8_t rx_credit_target(const struct rfcomm *r)
++{
++#ifdef HAVE_BLUETOOTH_OBEX
++    if (is_obex_dlci(r, r->dlci))
++        return OBEX_RX_CREDITS;
++#else
++    (void)r;
++#endif
++    return RX_CREDITS;
++}
++
+ /* A UIH frame with the len bytes at rfcomm_data(); on the data channel
+  * with flow control, credits ride along once the remote's run low */
+ static void uih_send(uint8_t dlci, size_t len)
+@@ -108,6 +143,7 @@ static void uih_send(uint8_t dlci, size_t len)
+     uint8_t hdr[HDR_MAX];
+     size_t h = 0;
+     bool data = dlci && r->cfc;
++    uint8_t target = rx_credit_target(r);
+ 
+     if (data && len) {
+         if (!r->tx_credits) {
+@@ -124,10 +160,10 @@ static void uih_send(uint8_t dlci, size_t len)
+     } else {
+         hdr[h++] = len << 1 | EA;
+     }
+-    if (data && r->rx_credits < RX_CREDITS) {
++    if (data && r->rx_credits < target) {
+         hdr[1] |= PF;
+-        hdr[h++] = RX_CREDITS - r->rx_credits;
+-        r->rx_credits = RX_CREDITS;
++        hdr[h++] = target - r->rx_credits;
++        r->rx_credits = target;
+     }
+     uint8_t *o = bt->tx + BT_HDR;
+     memmove(o + h, rfcomm_data(), len);
+@@ -136,16 +172,17 @@ static void uih_send(uint8_t dlci, size_t len)
+     l2cap_send(r->l2, h + len + FCS_LEN);
+ }
+ 
+-/* As frames of at most the remote's N1 (<= OUR_MTU, so one length byte:
+- * a frame's header and FCS stay clear of the bytes still to go) */
++/* Split into frames fitting both the negotiated N1 and bt->tx[]. */
+ void rfcomm_send(size_t len)
+ {
+     struct rfcomm *r = &bt->rfcomm;
+     uint8_t *d = rfcomm_data();
+     if (r->dlc != DLC_OPEN)
+         return;
++    size_t tx_max = MIN((size_t)r->mtu,
++                        (size_t)(BT_TX_SIZE - BT_HDR - HDR_MAX - FCS_LEN));
+     while (len) {
+-        size_t n = MIN(len, r->mtu);
++        size_t n = MIN(len, tx_max);
+         uih_send(r->dlci, n);
+         len -= n;
+         memmove(d, d + n, len);
+@@ -183,13 +220,21 @@ static void msc_send(void)
+ }
+ 
  /* The data channel is up, by either side: tell the remote our modem
 - * status, then hfp.c */
-+ * status, then hfp.c or obex.c */
++ * status, top up OBEX credits past the 3-bit PN limit, then notify upper layer */
  static void dlc_opened(void)
  {
      struct rfcomm *r = &bt->rfcomm;
      r->dlc = DLC_OPEN;
      msc_send();
++    if (r->cfc && r->rx_credits < rx_credit_target(r))
++        uih_send(r->dlci, 0);
      logf("bt: rfcomm dlci %u open%s", r->dlci, r->cfc ? ", credits" : "");
 +#ifdef HAVE_BLUETOOTH_OBEX
 +    if (is_obex_dlci(r, r->dlci)) {
@@ -700,7 +1196,7 @@ index c5782c3..eb6d55e 100644
      hfp_open();
  }
  
-@@ -198,9 +216,17 @@ static void session_reset(void)
+@@ -198,16 +243,24 @@ static void session_reset(void)
  {
      struct rfcomm *r = &bt->rfcomm;
      bool open = r->dlc == DLC_OPEN;
@@ -719,8 +1215,34 @@ index c5782c3..eb6d55e 100644
 +    (void)obex;
  }
  
- /* The remote's N1 from PN values, kept within 1..OUR_MTU (an N1 of 0
-@@ -311,7 +337,7 @@ static void frame_rx(const uint8_t *p, size_t n)
+-/* The remote's N1 from PN values, kept within 1..OUR_MTU (an N1 of 0
++/* The remote's N1 from PN values, capped to our channel limit (an N1 of 0
+  * would never end rfcomm_send()) */
+-static uint16_t pn_mtu(const uint8_t *v)
++static uint16_t pn_mtu(const struct rfcomm *r, uint8_t dlci, const uint8_t *v)
+ {
+-    return MAX(1, MIN(get_le16(v + 4), OUR_MTU));
++    return MAX(1, MIN(get_le16(v + 4), rx_mtu_limit(r, dlci)));
+ }
+ 
+ /* Parameters for the DLCI: from the remote's command (we answer with
+@@ -223,13 +276,13 @@ static void pn_rx(const uint8_t *v, size_t n, bool command)
+             return;
+         r->dlci = dlci;
+         r->cfc = cl == PN_CFC_REQ;
+-        r->mtu = pn_mtu(v);
++        r->mtu = pn_mtu(r, dlci, v);
+         r->tx_credits = v[7] & PN_K_MASK;
+         r->rx_credits = r->cfc ? RX_CREDITS : 0;
+         pn_send(false, r->cfc ? PN_CFC_ACK : 0, r->rx_credits);
+     } else if (r->dlc == DLC_W4_PN && dlci == r->dlci) {
+         r->cfc = cl == PN_CFC_ACK;
+-        r->mtu = pn_mtu(v);
++        r->mtu = pn_mtu(r, dlci, v);
+         r->tx_credits = r->cfc ? v[7] & PN_K_MASK : 0;
+         r->rx_credits = r->cfc ? RX_CREDITS : 0;
+         r->dlc = DLC_W4_UA;
+@@ -311,7 +364,7 @@ static void frame_rx(const uint8_t *p, size_t n)
                  control_send(0, UA);
              }
          } else if (r->state == RS_OPEN && r->dlc == DLC_NONE &&
@@ -729,7 +1251,7 @@ index c5782c3..eb6d55e 100644
              if (r->dlci != dlci) {      /* no parameter negotiation */
                  r->dlci = dlci;
                  r->cfc = false;
-@@ -343,8 +369,15 @@ static void frame_rx(const uint8_t *p, size_t n)
+@@ -343,8 +396,15 @@ static void frame_rx(const uint8_t *p, size_t n)
          if (!dlci) {
              l2cap_close(r->l2);
          } else if (dlci == r->dlci && r->dlc == DLC_OPEN) {
@@ -746,12 +1268,14 @@ index c5782c3..eb6d55e 100644
              if (r->initiator)
                  l2cap_close(r->l2);
          }
-@@ -356,8 +389,14 @@ static void frame_rx(const uint8_t *p, size_t n)
+@@ -356,10 +416,20 @@ static void frame_rx(const uint8_t *p, size_t n)
              r->tx_credits = MIN(r->tx_credits + credits, 255);
              if (len && r->cfc && r->rx_credits)
                  r->rx_credits--;
 -            if (len)
 -                hfp_rx(p, len);
+-            if (r->cfc && r->rx_credits <= RX_CREDITS / 2)
+-                uih_send(dlci, 0);      /* more credits */
 +            if (len) {
 +#ifdef HAVE_BLUETOOTH_OBEX
 +                if (is_obex_dlci(r, dlci))
@@ -760,9 +1284,15 @@ index c5782c3..eb6d55e 100644
 +#endif
 +                    hfp_rx(p, len);
 +            }
-             if (r->cfc && r->rx_credits <= RX_CREDITS / 2)
-                 uih_send(dlci, 0);      /* more credits */
++            if (r->cfc) {
++                uint8_t target = rx_credit_target(r);
++                uint8_t low = target > 8 ? (uint8_t)(target - 6) : (uint8_t)(target / 2);
++                if (r->rx_credits <= low)
++                    uih_send(dlci, 0);      /* more credits */
++            }
          }
+         break;
+     }
 diff --git a/firmware/bluetooth/sdp.c b/firmware/bluetooth/sdp.c
 index 4a79802..b78249b 100644
 --- a/firmware/bluetooth/sdp.c
@@ -855,3 +1385,35 @@ index 4a79802..b78249b 100644
  
  /* Our continuation state: 2 bytes, the offset reached in the list */
  #define CONT_LEN    2
+diff --git a/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c b/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
+index c211518..c562a0d 100644
+--- a/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
++++ b/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
+@@ -1162,7 +1162,11 @@ static const struct { uint32_t a, len; } zero_ranges[] = {
+ /* F-0063: local LMP features (EDR set, with 0x802b34 = 1) and the
+  * supported-command filter tables. */
+ static const uint8_t local_features[8] = {
++#ifdef HAVE_BLUETOOTH_OBEX
++    0x7f, 0xfe, 0xcd, 0xfe, 0xdb, 0xfd, 0x7b, 0x87,
++#else
+     0x7f, 0xfe, 0xcd, 0xfa, 0xdb, 0xfd, 0x7b, 0x87,
++#endif
+ };
+ #define FILTER_A      0x00802cf4u
+ #define FILTER_B      0x00802d3au
+diff --git a/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c b/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
+index ce964e2..23e14d8 100644
+--- a/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
++++ b/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
+@@ -485,7 +485,11 @@ static unsigned pack_async(uint8_t *p, uint8_t code, uint8_t len)
+  * takes, then release the buffer (ROM 0x305ec). Each fragment's header (and
+  * the H4 byte before it) overwrites the end of the previous fragment, so
+  * those bytes are saved and restored around the delivery. */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define ACL_RX_FRAG     1024
++#else
+ #define ACL_RX_FRAG     512
++#endif
+ #define ROM_ACL_RX_FREE ((void (*)(void *))BT_THUMB(0x305ec))
+ static void acl_rx(const struct acl_desc *d)
+ {

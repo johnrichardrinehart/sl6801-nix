@@ -6,18 +6,19 @@ The `rockbox-yp3-bt-obex` firmware variants add an OBEX Object Push Profile (`OP
 
 Patch: `patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch` (enabled by `-DHAVE_BLUETOOTH_OBEX`).
 
-- **SDP (`firmware/bluetooth/sdp.c`):** Publishes an OBEX Object Push service record (`HANDLE_OPP = 0x00010005`, `UUID 0x1105`, OPP 1.2) on RFCOMM server channel 2 with OBEX (`0x0008`) and supported formats `0xFF` (all formats). Expands `LIST_SIZE` to 416 bytes so full `PublicBrowseRoot` queries fit cleanly.
-- **RFCOMM (`firmware/bluetooth/rfcomm.c`):** Accepts inbound DLCs on channel 2 (`OBEX_OPP_CHANNEL`) alongside HFP on channel 1, keeping credit-based flow control active so SD card writes back-pressure the sender.
-- **OBEX server (`firmware/bluetooth/obex.c`):** Implements `CONNECT (0x80)`, single and multi-packet `PUT (0x02 / 0x82)`, `ABORT (0xFF)`, and `DISCONNECT (0x81)` with a 1024-byte packet buffer inside `struct bt_state`.
-  - Decodes UTF-16BE `NAME` headers to UTF-8, strips path separators, replaces FAT32-illegal characters, and disambiguates duplicate names (`_1`..`_999`).
-  - Streams incoming data to `/Music/Bluetooth/.obex_rx.part` and renames atomically into place on `PUT_FINAL`, deleting the `.part` file on `ABORT`, I/O error, or disconnect.
+- **SDP (`firmware/bluetooth/sdp.c`):** Publishes an OBEX Object Push record (`HANDLE_OPP = 0x00010005`, `UUID 0x1105`, OPP 1.2) on RFCOMM channel 2 with OBEX (`0x0008`) and formats `0xFF`. Sets `LIST_SIZE` to 416 bytes so full `PublicBrowseRoot` queries fit.
+- **RFCOMM (`firmware/bluetooth/rfcomm.c`):** Accepts inbound DLCs on channel 2 (`OBEX_OPP_CHANNEL`) alongside HFP on channel 1. Negotiates 1011-byte frames inside a 1021-byte L2CAP MTU (`BT_MTU`), expands `BT_RX_RING` to 16 KiB, and grants a 14-frame credit window (`OBEX_RX_CREDITS`).
+- **OBEX server (`firmware/bluetooth/obex.c`):** Implements `CONNECT (0x80)`, single and multi-packet `PUT (0x02 / 0x82)`, `ABORT (0xFF)`, and `DISCONNECT (0x81)`. Advertises 65,534-byte (`0xFFFE`) OBEX packets and boosts the CPU to 192 MHz during transfers.
+  - Decodes UTF-16BE `NAME` headers to UTF-8, strips path separators, replaces illegal FAT32 characters, and disambiguates duplicate names (`_1`..`_999`).
+  - Streams `BODY` and `END_OF_BODY` payloads into a 3×16 KiB ring queue. A background `obex_io` thread (`PRIORITY_BACKGROUND`) writes queued slots to `/Music/Bluetooth/.obex_rx.part` so `bt_thread` does not stall on SD writes.
+  - Drains the write queue and renames the temporary file atomically on `PUT_FINAL`. Deletes `.obex_rx.part` on `ABORT`, USB attach, I/O error, or disconnect.
   - Rejects transfers with `SERVICE_UNAVAILABLE (0xD3)` while USB Mass Storage is active (`bt->usb`).
-- **HCI and AVDTP (`firmware/bluetooth/hci.c`, `firmware/bluetooth/avdtp.c`):** Enables Inquiry + Page scan (`0x03`) when idle, sets the Object Transfer CoD bit (`0x30041c`), and skips outbound AVDTP probing for inbound phone or computer connections (`major 0x01 / 0x02`) or active OBEX sessions.
+- **HCI, baseband, and AVDTP (`firmware/bluetooth/hci.c`, `firmware/bluetooth/avdtp.c`, `bt-ctrl-yp3.c`, `bt-hci-yp3.c`):** Enables Inquiry + Page scan (`0x03`) when idle and sets the Object Transfer CoD bit (`0x30041c`). Enables 3 Mbps EDR ACL (`3-DH5`) with 1024-byte `ACL_RX_FRAG`, and requests a 3.75 ms `T_POLL` via `HCI_QoS_Setup` (`0x0807`) on OBEX open. Skips outbound AVDTP probing for inbound phone or computer links (`major 0x01 / 0x02`) and active OBEX sessions.
 - **Debug view (`firmware/bluetooth/debug.c`):** Displays live receive byte counts and the last received filename.
 
 ## Verification
 
-- `nix build .#checks.x86_64-linux.bt-obex-tests` compiles `tests/bt-obex/test_obex.c` directly against the patched `obex.c`, `rfcomm.c`, and `sdp.c` with `-Wall -Wextra -Werror -fsanitize=address,undefined` and verifies multi-packet transfers, filename sanitization, deduplication, `ABORT`, USB-active rejection, oversized-packet recovery, SDP `0x1105` discovery, and RFCOMM channel 2 dispatch.
+- `nix build .#checks.x86_64-linux.bt-obex-tests` compiles `tests/bt-obex/test_obex.c` against the patched `obex.c`, `rfcomm.c`, and `sdp.c` with `-Wall -Wextra -Werror -fsanitize=address,undefined`. The suite verifies streaming transfers, 3-slot async ring wrap-around, filename sanitization, deduplication, `ABORT`, USB attach/rejection, oversized-packet recovery, SDP `0x1105`, and RFCOMM channel 2 dispatch.
 - `nix build .#rockbox-yp3-bt-obex` and `nix build .#rockbox-yp3-bt-obex-sim` verify both ARMv7-M firmware and SDL simulator builds.
 
 ## Sending files from Linux or Android

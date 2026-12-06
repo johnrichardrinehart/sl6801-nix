@@ -24,7 +24,7 @@ pkgs.stdenv.mkDerivation {
     grep -vE '^#include "(bt|system)\.h"' firmware/bluetooth/sdp.c > work/sdp_body.inc
     cp ${testSrc} work/test_obex.c
 
-    "$CC" -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    "$CC" -O2 -g -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
       -Iwork work/test_obex.c -o work/test_obex
 
     ASAN_OPTIONS=detect_leaks=0 ./work/test_obex
