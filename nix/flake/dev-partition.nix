@@ -70,6 +70,14 @@
           obexPatch = ../../patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch;
           testSrc = ../../tests/bt-obex/test_obex.c;
         };
+
+        reloc-plugin-tests = import ../checks/reloc-plugin-tests.nix {
+          inherit pkgs;
+          rockboxSrc = inputs.rockbox-yp3;
+          relocPatch = ../../patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch;
+          testSrc = ../../tests/reloc-plugins/test_reloc.c;
+          builtFirmware = self'.packages.rockbox-yp3-bt-obex;
+        };
       };
 
       devShells.default = pkgs.mkShell {

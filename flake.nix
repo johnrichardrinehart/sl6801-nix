@@ -56,6 +56,8 @@
           basePatches = [
             ./patches/lcd-wake/0001-yp3-lcd-restart-panel-on-wake.patch
             ./patches/volume/0001-yp3-enable-perceptual-volume-25-steps.patch
+            ./patches/theme/0001-cabbiev2-numeric-battery.patch
+            ./patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch
           ];
           mkVariant =
             args:

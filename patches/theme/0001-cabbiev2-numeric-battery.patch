@@ -1,0 +1,16 @@
+diff -ruN a/wps/cabbiev2.128x160x16.yp3.wps b/wps/cabbiev2.128x160x16.yp3.wps
+--- a/wps/cabbiev2.128x160x16.yp3.wps	2026-12-06 09:14:34.986448343 -0500
++++ b/wps/cabbiev2.128x160x16.yp3.wps	2026-12-06 09:14:35.238665785 -0500
+@@ -17,9 +17,9 @@
+ %V(9,142,13,10,1)
+ %?mh<%xd(Aa)|%xd(Ab)>
+ 
+-#Battery Image
+-%V(28,143,16,9,1)
+-%?bp<%?bc<%xd(Ba)|%xd(Bb)>|%?bl<|%xd(Bc)|%xd(Bd)|%xd(Be)|%xd(Bf)|%xd(Bg)|%xd(Bh)|%xd(Bi)|%xd(Bj)>>
++#Battery Level (numeric)
++%V(23,143,25,10,0)
++%ac%?bc<+%bl%%|%bl%%>
+ 
+ #Volume Image
+ %V(48,143,13,9,1)

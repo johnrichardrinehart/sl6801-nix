@@ -1,0 +1,895 @@
+diff -ruN a/apps/plugin.c b/apps/plugin.c
+--- a/apps/plugin.c	2026-12-06 09:16:02.576960683 -0500
++++ b/apps/plugin.c	2026-12-06 09:22:48.510226180 -0500
+@@ -53,6 +53,10 @@
+ #include "codec_thread.h"
+ #include "module_arena.h"
+ #endif
++#ifdef HAVE_RELOCATABLE_PLUGINS
++#include "core_alloc_top.h"
++#include "lc_reloc.h"
++#endif
+ #include "devlog.h"
+ 
+ #if CONFIG_CHARGING
+@@ -907,6 +911,39 @@
+ };
+ 
+ static int plugin_buffer_handle;
++#ifdef HAVE_RELOCATABLE_PLUGINS
++/* Dynamic plugin allocation in audiobuf while audio owns module_arena. */
++#define PLUGIN_DYNAMIC_HEADROOM (16 * 1024)
++#define PLUGIN_DYNAMIC_EXTRA    (16 * 1024)
++static int plugin_code_handle;
++static unsigned char *active_plugin_buf = pluginbuf;
++static size_t active_plugin_buf_size = PLUGIN_BUFFER_SIZE;
++
++static void release_plugin_storage(void)
++{
++    if (plugin_code_handle > 0)
++    {
++        plugin_code_handle = core_free(plugin_code_handle);
++    }
++    else
++    {
++#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
++        module_arena_release_plugin();
++#endif
++    }
++    active_plugin_buf = pluginbuf;
++    active_plugin_buf_size = PLUGIN_BUFFER_SIZE;
++}
++#else
++#define active_plugin_buf      pluginbuf
++#define active_plugin_buf_size ((size_t)PLUGIN_BUFFER_SIZE)
++static inline void release_plugin_storage(void)
++{
++#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
++    module_arena_release_plugin();
++#endif
++}
++#endif
+ #ifdef HAVE_DEVLOG
+ static int plugin_running;            /* plugin_is_running() */
+ #endif
+@@ -952,9 +989,7 @@
+         {
+             lc_close(current_plugin_handle);
+             current_plugin_handle = pfn_tsr_exit = NULL;
+-#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+-            module_arena_release_plugin();
+-#endif
++            release_plugin_storage();
+             plugin_buffer_handle = core_free(plugin_buffer_handle);
+ 
+             if (!reenter)
+@@ -968,37 +1003,85 @@
+     if (!storage_disk_is_active())
+         splash(0, ID2P(LANG_WAIT));
+ #endif
+-#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+-    /* Claim intent before stopping: queued playback cannot reload an overlay
+-     * while stop/unload complete. Every loader is guarded in codecs.c. */
+-#ifdef HAVE_RECORDING
+-    /* not over the recording engine's encoder (see skin_data_load()) */
+-    if (audio_recording_ready())
++    strcpy(current_plugin, plugin);
++#if defined(HAVE_SHARED_CODEC_PLUGIN_BUFFER) && defined(HAVE_RELOCATABLE_PLUGINS)
++    /* If playback owns the shared arena, try loading a relocatable .rock
++     * into a pinned audiobuf slice so audio keeps playing in the background. */
++    bool audio_active = module_arena_codec_active() || audio_status() != 0;
++    if (audio_active)
+     {
+-        dev_msg("plugin", "%s: not loaded over the recording engine", plugin);
+-        return PLUGIN_ERROR;
++        size_t reloc_mem = 0;
++        if (lc_probe_reloc(plugin, &reloc_mem))
++        {
++            size_t need = ALIGN_UP(reloc_mem, 8);
++            size_t avail = core_allocatable();
++            if (avail >= need + PLUGIN_DYNAMIC_HEADROOM)
++            {
++                size_t spare = avail - need - PLUGIN_DYNAMIC_HEADROOM;
++                size_t extra = MIN(spare, (size_t)PLUGIN_DYNAMIC_EXTRA) & ~(size_t)7;
++                size_t alloc_sz = need + extra;
++                int h = core_alloc_top(alloc_sz);
++                if (h > 0)
++                {
++                    core_pin(h);
++                    unsigned char *dyn = core_get_data(h);
++                    current_plugin_handle = lc_open(plugin, dyn, alloc_sz);
++                    if (current_plugin_handle != NULL)
++                    {
++                        plugin_code_handle = h;
++                        active_plugin_buf = dyn;
++                        active_plugin_buf_size = alloc_sz;
++                        dev_msg("plugin", "%s: loaded dynamically (%lu B in audiobuf)",
++                                plugin, (unsigned long)alloc_sz);
++                    }
++                    else
++                    {
++                        core_free(h);
++                    }
++                }
++            }
++        }
+     }
+ #endif
+-    if (!module_arena_request_plugin())
+-    {
+-        dev_msg("plugin", "%s: module arena request refused", plugin);
+-        return PLUGIN_ERROR;
+-    }
+-    audio_hard_stop();
+-    codec_unload();
+-    if (!module_arena_acquire_plugin())
++    if (current_plugin_handle == NULL)
+     {
+-        dev_msg("plugin", "%s: module arena not acquired", plugin);
+-        module_arena_release_plugin();
+-        return PLUGIN_ERROR;
+-    }
++#if defined(HAVE_SHARED_CODEC_PLUGIN_BUFFER) && defined(HAVE_RELOCATABLE_PLUGINS)
++        if (audio_active && !yesno_pop("Stop playback to run plugin?"))
++            return PLUGIN_OK;
+ #endif
+-    strcpy(current_plugin, plugin);
+-    current_plugin_handle = lc_open(plugin, pluginbuf, PLUGIN_BUFFER_SIZE);
+-    if (current_plugin_handle == NULL) {
+ #ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+-        module_arena_release_plugin();
++        /* Claim intent before stopping: queued playback cannot reload an overlay
++         * while stop/unload complete. Every loader is guarded in codecs.c. */
++#ifdef HAVE_RECORDING
++        /* not over the recording engine's encoder (see skin_data_load()) */
++        if (audio_recording_ready())
++        {
++            dev_msg("plugin", "%s: not loaded over the recording engine", plugin);
++            return PLUGIN_ERROR;
++        }
++#endif
++        if (!module_arena_request_plugin())
++        {
++            dev_msg("plugin", "%s: module arena request refused", plugin);
++            return PLUGIN_ERROR;
++        }
++        audio_hard_stop();
++        codec_unload();
++        if (!module_arena_acquire_plugin())
++        {
++            dev_msg("plugin", "%s: module arena not acquired", plugin);
++            module_arena_release_plugin();
++            return PLUGIN_ERROR;
++        }
+ #endif
++#ifdef HAVE_RELOCATABLE_PLUGINS
++        active_plugin_buf = pluginbuf;
++        active_plugin_buf_size = PLUGIN_BUFFER_SIZE;
++#endif
++        current_plugin_handle = lc_open(plugin, pluginbuf, PLUGIN_BUFFER_SIZE);
++    }
++    if (current_plugin_handle == NULL) {
++        release_plugin_storage();
+         if (global_settings.talk_menu)
+         {
+             talk_id(LANG_PLUGIN_CANT_OPEN, false);
+@@ -1017,8 +1100,8 @@
+         || hdr->magic != PLUGIN_MAGIC
+         || hdr->target_id != TARGET_ID
+ #if (CONFIG_PLATFORM & PLATFORM_NATIVE)
+-        || hdr->load_addr != pluginbuf
+-        || hdr->end_addr > pluginbuf + PLUGIN_BUFFER_SIZE
++        || hdr->load_addr != active_plugin_buf
++        || hdr->end_addr > active_plugin_buf + active_plugin_buf_size
+ #endif
+         )
+     {
+@@ -1035,9 +1118,7 @@
+     {
+         lc_close(current_plugin_handle);
+         current_plugin_handle = NULL;
+-#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+-        module_arena_release_plugin();
+-#endif
++        release_plugin_storage();
+         splash(HZ*2, hdr ? ID2P(LANG_PLUGIN_WRONG_VERSION)
+                          : ID2P(LANG_PLUGIN_WRONG_MODEL));
+         return -1;
+@@ -1045,7 +1126,7 @@
+ 
+ #if (CONFIG_PLATFORM & PLATFORM_NATIVE)
+     /* tlsf crashes observed on arm with 0x4 aligned addresses */
+-    plugin_size = ALIGN_UP(hdr->end_addr - pluginbuf, 0x8);
++    plugin_size = ALIGN_UP(hdr->end_addr - active_plugin_buf, 0x8);
+ #else
+     plugin_size = 0;
+ #endif
+@@ -1117,9 +1198,7 @@
+     {   /* close handle if plugin is no tsr one */
+         lc_close(current_plugin_handle);
+         current_plugin_handle = NULL;
+-#ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+-        module_arena_release_plugin();
+-#endif
++        release_plugin_storage();
+         plugin_buffer_handle = core_free(plugin_buffer_handle);
+     }
+ 
+@@ -1200,13 +1279,13 @@
+     if (current_plugin_handle)
+     {
+         locked_size = ALIGN_UP(plugin_size + buffer_size, 0x8);
+-        if (locked_size > PLUGIN_BUFFER_SIZE)
+-            locked_size = PLUGIN_BUFFER_SIZE;
++        if (locked_size > active_plugin_buf_size)
++            locked_size = active_plugin_buf_size;
+ 
+         plugin_size = locked_size;
+     }
+ 
+-    return (PLUGIN_BUFFER_SIZE - locked_size);
++    return (active_plugin_buf_size - locked_size);
+ }
+ 
+ /* Returns a pointer to the portion of the plugin buffer that is not already
+@@ -1217,11 +1296,12 @@
+ 
+     if (current_plugin_handle)
+     {
+-        if (plugin_size >= PLUGIN_BUFFER_SIZE)
++        if ((size_t)plugin_size >= active_plugin_buf_size)
+             return NULL;
+ 
+-        *buffer_size = PLUGIN_BUFFER_SIZE-plugin_size;
++        *buffer_size = active_plugin_buf_size - plugin_size;
+         buffer_pos = plugin_size;
++        return &active_plugin_buf[buffer_pos];
+     }
+     else
+     {
+@@ -1252,6 +1332,10 @@
+ {
+     if (plugin_buffer_handle <= 0)
+     {
++#ifdef HAVE_RELOCATABLE_PLUGINS
++        if (plugin_code_handle > 0)
++            audio_hard_stop();
++#endif
+         plugin_buffer_handle = core_alloc_maximum(&plugin_buffer_size,
+                                                   &buflib_ops_locked);
+ #if defined(YP3_SL6801)
+diff -ruN a/apps/plugins/plugins.make b/apps/plugins/plugins.make
+--- a/apps/plugins/plugins.make	2026-12-06 09:16:02.593167268 -0500
++++ b/apps/plugins/plugins.make	2026-12-06 09:16:02.841998005 -0500
+@@ -162,6 +162,10 @@
+ else
+  PLUGINLDFLAGS = -T$(PLUGINLINK_LDS) -Wl,--gc-sections -Wl,-Map,$*.map
+  OVERLAYLDFLAGS = -T$(OVERLAYREF_LDS) -Wl,--gc-sections -Wl,-Map,$*.refmap $(GLOBAL_LDOPTS)
++ifeq ($(MODELNAME),yp3)
++ PLUGINFLAGS += -mword-relocations
++ PLUGINLDFLAGS += -Wl,--emit-relocs
++endif
+ endif
+ PLUGINLDFLAGS += $(GLOBAL_LDOPTS)
+ 
+diff -ruN a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
+--- a/firmware/export/config/yp3.h	2026-12-06 09:16:02.599435664 -0500
++++ b/firmware/export/config/yp3.h	2026-12-06 09:16:02.841532319 -0500
+@@ -202,6 +202,9 @@
+ #define CODEC_SIZE (128 * 1024 - YP3_DIAG_RETAINED_BYTES)
+ #define PLUGIN_BUFFER_SIZE CODEC_SIZE
+ #define HAVE_SHARED_CODEC_PLUGIN_BUFFER
++#if !defined(BOOTLOADER) && !defined(SIMULATOR)
++#define HAVE_RELOCATABLE_PLUGINS
++#endif
+ /* Codecs too big for the arena run from flash (XIP): code and rodata in the
+  * codec flash area, data, bss and hot code/tables (ICODE_ATTR...) in the
+  * arena, the rest of the arena is their heap. The core
+diff -ruN a/firmware/include/lc_reloc.h b/firmware/include/lc_reloc.h
+--- a/firmware/include/lc_reloc.h	1969-12-31 19:00:00.000000000 -0500
++++ b/firmware/include/lc_reloc.h	2026-12-06 09:16:02.630960452 -0500
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Internal trailer format and probe helper for relocatable .rock plugins.
++ * Kept out of load_code.h / plugin.h so MODULE_BUILD_ID is unchanged. */
++#ifndef __LC_RELOC_H__
++#define __LC_RELOC_H__
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ROCK_RELOC_MAGIC    0x434c5252u /* "RRLC" */
++#define ROCK_RELOC_ABS32    1u          /* 1 word: (1 << 24) | off */
++#define ROCK_RELOC_MOVW     2u          /* 2 words: (2 << 24) | off, orig_target */
++#define ROCK_RELOC_MOVT     3u          /* 2 words: (3 << 24) | off, orig_target */
++
++struct rock_reloc_footer {
++    uint32_t magic;       /* ROCK_RELOC_MAGIC */
++    uint32_t image_size;  /* 4-byte padded binary image bytes before relocs */
++    uint32_t reloc_words; /* count of uint32_t words in relocation table */
++    uint32_t mem_size;    /* orig_end_addr - orig_load_addr */
++};
++
++#ifdef HAVE_RELOCATABLE_PLUGINS
++bool lc_probe_reloc(const char *filename, size_t *mem_size_out);
++#endif
++
++#endif /* __LC_RELOC_H__ */
+diff -ruN a/firmware/lc-rock.c b/firmware/lc-rock.c
+--- a/firmware/lc-rock.c	2026-12-06 09:16:02.607439755 -0500
++++ b/firmware/lc-rock.c	2026-12-06 09:16:02.632960443 -0500
+@@ -18,21 +18,171 @@
+  *
+  ****************************************************************************/
+ 
++#ifndef LC_RELOC_HOST_TEST
++#include <string.h>
+ #include "config.h"
+ #include "system.h"
+ #include "kernel.h"
+ #include "file.h"
+ #include "debug.h"
+ #include "load_code.h"
++#include "lc_reloc.h"
++#endif
++
++static bool lc_read_all(int fd, void *dst, size_t len)
++{
++    unsigned char *p = dst;
++    while (len)
++    {
++        ssize_t r = read(fd, p, len);
++        if (r <= 0)
++            return false;
++        p += (size_t)r;
++        len -= (size_t)r;
++    }
++    return true;
++}
++
++#ifdef HAVE_RELOCATABLE_PLUGINS
++static bool lc_read_footer(int fd, off_t fsize, const struct lc_header *hdr,
++                           struct rock_reloc_footer *ftr)
++{
++    if (fsize < (off_t)(sizeof(*hdr) + sizeof(*ftr)))
++        return false;
++    if (hdr->end_addr < hdr->load_addr)
++        return false;
++    if (lseek(fd, fsize - (off_t)sizeof(*ftr), SEEK_SET) < 0)
++        return false;
++    if (!lc_read_all(fd, ftr, sizeof(*ftr)))
++        return false;
++    if (ftr->magic != ROCK_RELOC_MAGIC)
++        return false;
++    if (ftr->image_size < sizeof(*hdr) || (ftr->image_size & 3u) != 0)
++        return false;
++    if (ftr->mem_size < ftr->image_size)
++        return false;
++    if ((uint32_t)(hdr->end_addr - hdr->load_addr) != ftr->mem_size)
++        return false;
++    if (ftr->reloc_words > ((uint32_t)fsize - sizeof(*ftr) - ftr->image_size) / 4u)
++        return false;
++    if ((off_t)ftr->image_size + (off_t)ftr->reloc_words * 4 + (off_t)sizeof(*ftr) != fsize)
++        return false;
++    return true;
++}
++
++bool lc_probe_reloc(const char *filename, size_t *mem_size_out)
++{
++    int fd = open(filename, O_RDONLY);
++    struct lc_header hdr;
++    struct rock_reloc_footer ftr;
++    bool ok = false;
++
++    if (fd < 0)
++        return false;
++
++    off_t fsize = ffilesize(fd);
++    if (fsize >= (off_t)(sizeof(hdr) + sizeof(ftr)) &&
++        lc_read_all(fd, &hdr, sizeof(hdr)) &&
++        lc_read_footer(fd, fsize, &hdr, &ftr))
++    {
++        if (mem_size_out)
++            *mem_size_out = ftr.mem_size;
++        ok = true;
++    }
++    close(fd);
++    return ok;
++}
++
++struct reloc_reader {
++    int fd;
++    uint32_t rem;
++    uint32_t pos;
++    uint32_t len;
++    uint32_t buf[64];
++};
++
++static bool reloc_next(struct reloc_reader *r, uint32_t *out)
++{
++    if (r->pos == r->len)
++    {
++        if (!r->rem)
++            return false;
++        uint32_t want = r->rem < 64u ? r->rem : 64u;
++        if (!lc_read_all(r->fd, r->buf, (size_t)want * sizeof(uint32_t)))
++            return false;
++        r->pos = 0;
++        r->len = want;
++        r->rem -= want;
++    }
++    *out = r->buf[r->pos++];
++    return true;
++}
++
++static bool lc_apply_relocs(int fd, unsigned char *buf, size_t img_size,
++                            uint32_t reloc_words, uint32_t delta)
++{
++    struct reloc_reader r = { .fd = fd, .rem = reloc_words, .pos = 0, .len = 0 };
++    uint32_t word;
++
++    if (lseek(fd, (off_t)img_size, SEEK_SET) < 0)
++        return false;
++
++    while (r.pos < r.len || r.rem > 0)
++    {
++        if (!reloc_next(&r, &word))
++            return false;
++        uint32_t tag = word >> 24;
++        uint32_t off = word & 0x00ffffffu;
++        if (off + 4u > img_size)
++            return false;
++
++        if (tag == ROCK_RELOC_ABS32)
++        {
++            uint32_t v;
++            memcpy(&v, buf + off, 4);
++            v += delta;
++            memcpy(buf + off, &v, 4);
++        }
++        else if (tag == ROCK_RELOC_MOVW || tag == ROCK_RELOC_MOVT)
++        {
++            uint32_t orig_val;
++            if (!reloc_next(&r, &orig_val))
++                return false;
++            uint32_t v = orig_val + delta;
++            uint16_t imm = (tag == ROCK_RELOC_MOVW) ? (uint16_t)(v & 0xffffu)
++                                                    : (uint16_t)(v >> 16);
++            uint16_t hw1, hw2;
++            memcpy(&hw1, buf + off, 2);
++            memcpy(&hw2, buf + off + 2, 2);
++            hw1 = (uint16_t)((hw1 & ~0x040fu) | ((imm >> 12) & 0x000fu) |
++                             ((imm & 0x0800u) >> 1));
++            hw2 = (uint16_t)((hw2 & ~0x70ffu) | ((imm & 0x0700u) << 4) |
++                             (imm & 0x00ffu));
++            memcpy(buf + off, &hw1, 2);
++            memcpy(buf + off + 2, &hw2, 2);
++        }
++        else
++        {
++            return false;
++        }
++    }
++    return true;
++}
++#endif /* HAVE_RELOCATABLE_PLUGINS */
+ 
+ /* load binary blob from disk to memory, returning a handle */
+ void * lc_open(const char *filename, unsigned char *buf, size_t buf_size)
+ {
+     int fd = open(filename, O_RDONLY);
+-    ssize_t read_size;
+     struct lc_header hdr;
+-    unsigned char *buf_end = buf+buf_size;
+-    off_t copy_size;
++    unsigned char *buf_end = buf + buf_size;
++    off_t fsize;
++    size_t img_size;
++    size_t copy_size;
++#ifdef HAVE_RELOCATABLE_PLUGINS
++    struct rock_reloc_footer ftr;
++    bool has_reloc = false;
++#endif
+ 
+     if (fd < 0)
+     {
+@@ -48,47 +198,67 @@
+     }
+ #endif
+ 
+-    /* read the header to obtain the load address */
+-    read_size = read(fd, &hdr, sizeof(hdr));
+-
+-    if (read_size < 0)
++    fsize = ffilesize(fd);
++    if (fsize < (off_t)sizeof(hdr))
+     {
+-        DEBUGF("Could not read from file");
++        DEBUGF("File too small");
+         goto error_fd;
+     }
+ 
+-    /* hdr.end_addr points to the end of the bss section,
+-     * but there might be idata/icode behind that so the bytes to copy
+-     * can be larger */
+-    copy_size = MAX(ffilesize(fd), hdr.end_addr - hdr.load_addr);
+-
+-    if (hdr.load_addr < buf || (hdr.load_addr+copy_size) > buf_end)
++    /* read the header to obtain the load address */
++    if (!lc_read_all(fd, &hdr, sizeof(hdr)))
+     {
+-        DEBUGF("Binary doesn't fit into memory");
++        DEBUGF("Could not read from file");
+         goto error_fd;
+     }
+ 
+-    /* go back to beginning to load the whole thing (incl. header) */
+-    if (lseek(fd, 0, SEEK_SET) < 0)
+-    {
+-        DEBUGF("lseek failed");
+-        goto error_fd;
+-    }
++#ifdef HAVE_RELOCATABLE_PLUGINS
++    has_reloc = lc_read_footer(fd, fsize, &hdr, &ftr);
++    img_size = has_reloc ? (size_t)ftr.image_size : (size_t)fsize;
++#else
++    img_size = (size_t)fsize;
++#endif
+ 
+-    /* the header has the addresses where the code is linked at */
+-    read_size = read(fd, hdr.load_addr, copy_size);
+-    close(fd);
++    /* hdr.end_addr points to the end of the bss section,
++     * but there might be idata/icode behind that so the bytes to copy
++     * can be larger */
++    copy_size = MAX(img_size, (size_t)(hdr.end_addr - hdr.load_addr));
+ 
+-    if (read_size < 0)
++    if (hdr.load_addr >= buf && (hdr.load_addr + copy_size) <= buf_end)
+     {
+-        DEBUGF("Could not read from file");
+-        goto error;
++        /* Fixed-address load: no relocation needed */
++        if (lseek(fd, 0, SEEK_SET) < 0 ||
++            !lc_read_all(fd, hdr.load_addr, img_size))
++        {
++            DEBUGF("Could not read from file");
++            goto error_fd;
++        }
++        close(fd);
++        commit_discard_idcache();
++        return hdr.load_addr;
++    }
++
++#ifdef HAVE_RELOCATABLE_PLUGINS
++    if (has_reloc && copy_size <= buf_size && (((uintptr_t)buf) & 3u) == 0)
++    {
++        uint32_t delta = (uint32_t)((uintptr_t)buf - (uintptr_t)hdr.load_addr);
++        if (lseek(fd, 0, SEEK_SET) < 0 || !lc_read_all(fd, buf, img_size))
++        {
++            DEBUGF("Could not read relocatable image");
++            goto error_fd;
++        }
++        if (!lc_apply_relocs(fd, buf, img_size, ftr.reloc_words, delta))
++        {
++            DEBUGF("Relocation failed");
++            goto error_fd;
++        }
++        close(fd);
++        commit_discard_idcache();
++        return buf;
+     }
++#endif
+ 
+-    /* commit dcache and discard icache */
+-    commit_discard_idcache();
+-    /* return a pointer the header, reused by lc_get_header() */
+-    return hdr.load_addr;
++    DEBUGF("Binary doesn't fit into memory");
+ 
+ error_fd:
+     close(fd);
+diff -ruN a/tools/functions.make b/tools/functions.make
+--- a/tools/functions.make	2026-12-06 09:16:02.616475056 -0500
++++ b/tools/functions.make	2026-12-06 09:16:02.842197816 -0500
+@@ -36,7 +36,7 @@
+ # handles the $(1) == $(2) case too
+ ifndef APP_TYPE
+ objcopy = $(OC) $(if $(filter yes, $(USE_ELF)), -S -x, -O binary) $(1) $(2)	# objcopy native
+-objcopy_plugin = $(OC) $(if $(filter yes, $(PLUGIN_USE_ELF)), -S -x, -O binary) $(1) $(2)
++objcopy_plugin = $(OC) $(if $(filter yes, $(PLUGIN_USE_ELF)), -S -x, -O binary) $(1) $(2)$(if $(and $(filter yp3,$(MODELNAME)),$(filter %.rock,$(2))), && python3 $(TOOLSDIR)/yp3/reloc_rock.py $(1) $(2))
+ else ifneq (,$(findstring sdl-sim,$(APP_TYPE)))
+ objcopy = cp $(1) $(1).tmp;mv -f $(1).tmp $(2)		# objcopy simulator
+ objcopy_plugin = $(objcopy)
+diff -ruN a/tools/yp3/reloc_rock.py b/tools/yp3/reloc_rock.py
+--- a/tools/yp3/reloc_rock.py	1969-12-31 19:00:00.000000000 -0500
++++ b/tools/yp3/reloc_rock.py	2026-12-06 09:27:02.919940090 -0500
+@@ -0,0 +1,287 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Append a compact ARM Thumb-2 relocation trailer ("RRLC") to a .rock plugin.
++
++Reads the linked ELF produced with -Wl,--emit-relocs, filters section-relative
++absolute relocations inside the plugin's RAM image, and appends the relocation
++table plus a 16-byte rock_reloc_footer to the flat .rock binary. Plugins that
++load fixed-address overlays (imageviewer.rock) or contain unsupported
++relocations are left unmodified so the loader falls back to the fixed arena.
++"""
++import os
++import struct
++import sys
++
++ROCK_RELOC_MAGIC = 0x434C5252  # "RRLC"
++ROCK_RELOC_ABS32 = 1
++ROCK_RELOC_MOVW = 2
++ROCK_RELOC_MOVT = 3
++
++SHT_SYMTAB = 2
++SHT_RELA = 4
++SHT_REL = 9
++SHF_ALLOC = 0x2
++SHN_UNDEF = 0
++SHN_ABS = 0xFFF1
++
++# ARM EABI relocation types
++R_ARM_NONE = 0
++R_ARM_PC24 = 1
++R_ARM_ABS32 = 2
++R_ARM_REL32 = 3
++R_ARM_THM_CALL = 10
++R_ARM_CALL = 28
++R_ARM_JUMP24 = 29
++R_ARM_THM_JUMP24 = 30
++R_ARM_TARGET1 = 38
++R_ARM_V4BX = 40
++R_ARM_PREL31 = 42
++R_ARM_THM_MOVW_ABS_NC = 47
++R_ARM_THM_MOVT_ABS = 48
++R_ARM_THM_JUMP19 = 51
++R_ARM_THM_JUMP11 = 102
++R_ARM_THM_JUMP8 = 103
++R_ARM_THM_PC8 = 104
++R_ARM_THM_PC12 = 105
++
++PC_REL_RELOCS = {
++    R_ARM_NONE,
++    R_ARM_PC24,
++    R_ARM_REL32,
++    R_ARM_THM_CALL,
++    R_ARM_CALL,
++    R_ARM_JUMP24,
++    R_ARM_THM_JUMP24,
++    R_ARM_V4BX,
++    R_ARM_PREL31,
++    R_ARM_THM_JUMP19,
++    R_ARM_THM_JUMP11,
++    R_ARM_THM_JUMP8,
++    R_ARM_THM_PC8,
++    R_ARM_THM_PC12,
++}
++
++# Plugins that load fixed-address .ovl overlays into their own buffer
++SKIP_BASENAMES = {"imageviewer.rock"}
++
++
++def decode_thm_mov_imm16(hw1: int, hw2: int) -> int:
++    imm4 = hw1 & 0x000F
++    i = (hw1 >> 10) & 0x1
++    imm3 = (hw2 >> 12) & 0x7
++    imm8 = hw2 & 0x00FF
++    return (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8
++
++
++def parse_elf(elf_bytes: bytes):
++    if elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 1 or elf_bytes[5] != 1:
++        raise ValueError("not little-endian ELF32")
++    e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
++        "<IIHHHHHH", elf_bytes, 32
++    )
++    sections = []
++    for idx in range(e_shnum):
++        off = e_shoff + idx * e_shentsize
++        fields = struct.unpack_from("<IIIIIIIIII", elf_bytes, off)
++        sections.append(
++            {
++                "idx": idx,
++                "name_off": fields[0],
++                "type": fields[1],
++                "flags": fields[2],
++                "addr": fields[3],
++                "offset": fields[4],
++                "size": fields[5],
++                "link": fields[6],
++                "info": fields[7],
++                "entsize": fields[9],
++            }
++        )
++    shstr = sections[e_shstrndx]
++    shstr_bytes = elf_bytes[shstr["offset"] : shstr["offset"] + shstr["size"]]
++    for s in sections:
++        end = shstr_bytes.find(b"\x00", s["name_off"])
++        s["name"] = shstr_bytes[s["name_off"] : end].decode("ascii", "replace")
++
++    symtabs = {}
++    for s in sections:
++        if s["type"] == SHT_SYMTAB:
++            strsec = sections[s["link"]]
++            strtab = elf_bytes[strsec["offset"] : strsec["offset"] + strsec["size"]]
++            syms = []
++            entsz = s["entsize"] or 16
++            for i in range(0, s["size"], entsz):
++                st_name, st_value, st_size, st_info, st_other, st_shndx = (
++                    struct.unpack_from("<IIIBBH", elf_bytes, s["offset"] + i)
++                )
++                end = strtab.find(b"\x00", st_name)
++                name = strtab[st_name:end].decode("ascii", "replace") if st_name < len(strtab) else ""
++                syms.append((st_value, st_info, st_shndx, name))
++            symtabs[s["idx"]] = syms
++    return sections, symtabs
++
++
++def process(elf_path: str, rock_path: str) -> int:
++    if os.path.basename(rock_path) in SKIP_BASENAMES:
++        return 0
++
++    with open(elf_path, "rb") as f:
++        elf_bytes = f.read()
++    with open(rock_path, "rb") as f:
++        rock_bytes = f.read()
++
++    if len(rock_bytes) < 28:
++        return 0
++
++    magic, target_id, api_ver, load_addr, end_addr = struct.unpack_from(
++        "<IHHII", rock_bytes, 0
++    )
++    if end_addr < load_addr:
++        return 0
++    mem_size = end_addr - load_addr
++    padded_img_size = (len(rock_bytes) + 3) & ~3
++    if mem_size < padded_img_size or padded_img_size >= (1 << 24):
++        return 0
++
++    sections, symtabs = parse_elf(elf_bytes)
++    # Include empty NOLOAD linker sections like .pluginend (sh_flags may omit SHF_ALLOC)
++    ram_shndxs = {
++        s["idx"]
++        for s in sections
++        if s["addr"] != 0
++        and load_addr <= s["addr"] <= end_addr
++        and s["addr"] + s["size"] <= end_addr
++    }
++
++    # First pass: collect MOVW low16 per symbol index in case a MOVT pairs with it
++    movw_low16_by_sym = {}
++    raw_relocs = []
++
++    for s in sections:
++        if s["type"] not in (SHT_REL, SHT_RELA):
++            continue
++        target_sec = sections[s["info"]]
++        if not (target_sec["flags"] & SHF_ALLOC) or target_sec["idx"] not in ram_shndxs:
++            continue
++        syms = symtabs.get(s["link"])
++        if syms is None:
++            return 0
++        is_rela = s["type"] == SHT_RELA
++        entsz = s["entsize"] or (12 if is_rela else 8)
++        for i in range(0, s["size"], entsz):
++            if is_rela:
++                r_offset, r_info, r_addend = struct.unpack_from(
++                    "<IIi", elf_bytes, s["offset"] + i
++                )
++            else:
++                r_offset, r_info = struct.unpack_from("<II", elf_bytes, s["offset"] + i)
++                r_addend = None
++            r_sym = r_info >> 8
++            r_type = r_info & 0xFF
++            if r_type in PC_REL_RELOCS:
++                continue
++            if r_sym >= len(syms):
++                return 0
++            st_value, st_info, st_shndx, sym_name = syms[r_sym]
++            if st_shndx == SHN_UNDEF or sym_name == "module_build_id":
++                continue
++            if st_shndx == SHN_ABS:
++                if not (load_addr <= st_value <= end_addr):
++                    continue
++            elif st_shndx not in ram_shndxs:
++                # GNU ld attaches symbols from discarded empty output sections
++                # (e.g. plugin_end_addr in .pluginend) to the next non-alloc
++                # section (.comment, addr == 0) while preserving their RAM VMA.
++                if not (
++                    st_shndx < len(sections)
++                    and sections[st_shndx]["addr"] == 0
++                    and load_addr <= st_value <= end_addr
++                ):
++                    sec_name = sections[st_shndx]["name"] if st_shndx < len(sections) else "?"
++                    sys.stderr.write(
++                        f"reloc_rock: {os.path.basename(rock_path)}: skipping (reloc to external section {st_shndx} {sec_name} sym={sym_name} val={st_value:#x})\n"
++                    )
++                    return 0
++            off = r_offset - load_addr
++            if off < 0 or off + 4 > len(rock_bytes):
++                sys.stderr.write(
++                    f"reloc_rock: {os.path.basename(rock_path)}: skipping (reloc offset {off:#x} out of range)\n"
++                )
++                return 0
++            raw_relocs.append((r_type, off, r_sym, st_value, r_addend))
++            if r_type == R_ARM_THM_MOVW_ABS_NC:
++                hw1, hw2 = struct.unpack_from("<HH", rock_bytes, off)
++                movw_low16_by_sym.setdefault((s["info"], r_sym), set()).add(
++                    decode_thm_mov_imm16(hw1, hw2)
++                )
++
++    reloc_words = []
++    seen_abs32 = set()
++
++    for r_type, off, r_sym, st_value, r_addend in raw_relocs:
++        if r_type in (R_ARM_ABS32, R_ARM_TARGET1):
++            if off not in seen_abs32:
++                seen_abs32.add(off)
++                reloc_words.append((ROCK_RELOC_ABS32 << 24) | off)
++        elif r_type == R_ARM_THM_MOVW_ABS_NC:
++            hw1, hw2 = struct.unpack_from("<HH", rock_bytes, off)
++            low16 = decode_thm_mov_imm16(hw1, hw2)
++            orig_val = (st_value & 0xFFFF0000) | low16
++            reloc_words.append((ROCK_RELOC_MOVW << 24) | off)
++            reloc_words.append(orig_val)
++        elif r_type == R_ARM_THM_MOVT_ABS:
++            hw1, hw2 = struct.unpack_from("<HH", rock_bytes, off)
++            high16 = decode_thm_mov_imm16(hw1, hw2)
++            if r_addend is not None:
++                orig_val = (st_value + r_addend) & 0xFFFFFFFF
++            elif ((st_value >> 16) & 0xFFFF) == high16:
++                orig_val = st_value & 0xFFFFFFFF
++            else:
++                # Try matching unique MOVW low16 for this symbol
++                cands = set()
++                for (sec_i, sym_i), vals in movw_low16_by_sym.items():
++                    if sym_i == r_sym:
++                        cands |= vals
++                if len(cands) == 1:
++                    orig_val = (high16 << 16) | next(iter(cands))
++                else:
++                    sys.stderr.write(
++                        f"reloc_rock: {os.path.basename(rock_path)}: skipping (ambiguous MOVT at {off:#x})\n"
++                    )
++                    return 0
++            reloc_words.append((ROCK_RELOC_MOVT << 24) | off)
++            reloc_words.append(orig_val)
++        else:
++            sys.stderr.write(
++                f"reloc_rock: {os.path.basename(rock_path)}: skipping (unsupported reloc type {r_type} at {off:#x})\n"
++            )
++            return 0
++
++    # Verify essential plugin_header pointers are present (offsets 8, 12, 20, 24 with HAVE_EXACT_MODULE_API)
++    # lc_header: magic(0), target_id(4), api_ver(6), load_addr(8), end_addr(12), build_id(16),
++    # plugin_header: entry_point(20), api(24), api_size(28)
++    for req_off in (8, 12, 20, 24):
++        if req_off not in seen_abs32:
++            sys.stderr.write(
++                f"reloc_rock: {os.path.basename(rock_path)}: skipping (missing header reloc at {req_off})\n"
++            )
++            return 0
++
++    pad = b"\x00" * (padded_img_size - len(rock_bytes))
++    reloc_blob = struct.pack(f"<{len(reloc_words)}I", *reloc_words)
++    footer = struct.pack(
++        "<IIII", ROCK_RELOC_MAGIC, padded_img_size, len(reloc_words), mem_size
++    )
++    with open(rock_path, "wb") as f:
++        f.write(rock_bytes)
++        f.write(pad)
++        f.write(reloc_blob)
++        f.write(footer)
++    return 0
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 3:
++        sys.stderr.write("usage: reloc_rock.py <plugin.elf> <plugin.rock>\n")
++        sys.exit(2)
++    sys.exit(process(sys.argv[1], sys.argv[2]))
