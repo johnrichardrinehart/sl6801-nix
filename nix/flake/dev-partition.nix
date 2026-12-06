@@ -60,7 +60,16 @@
           fwhelper
           rockbox-yp3-sim
           rockbox-yp3-firmware
+          rockbox-yp3-bt-obex
+          rockbox-yp3-bt-obex-sim
           ;
+
+        bt-obex-tests = import ../checks/bt-obex-tests.nix {
+          inherit pkgs;
+          rockboxSrc = inputs.rockbox-yp3;
+          obexPatch = ../../patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch;
+          testSrc = ../../tests/bt-obex/test_obex.c;
+        };
       };
 
       devShells.default = pkgs.mkShell {

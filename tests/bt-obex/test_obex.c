@@ -1,0 +1,603 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Host unit and integration tests for SL6801 Rockbox OBEX Object Push
+ * (obex.c + sdp.c + rfcomm.c) compiled directly with ASan/UBSan. */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define HAVE_BLUETOOTH_OBEX 1
+#define OBEX_HOST_TEST 1
+
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+
+static char test_root[256];
+static char test_music_dir[300];
+static char test_inbox_dir[320];
+
+#define OBEX_ROOT_DIR test_music_dir
+#define OBEX_INBOX_DIR test_inbox_dir
+#define logf(...) ((void)0)
+
+static size_t host_strlcpy(char *dst, const char *src, size_t size)
+{
+    size_t len = strlen(src);
+    if (size) {
+        size_t copy = len >= size ? size - 1 : len;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return len;
+}
+#define strlcpy host_strlcpy
+
+static int host_mkdir(const char *path)
+{
+    return mkdir(path, 0755);
+}
+#define mkdir(p) host_mkdir(p)
+
+static bool file_exists(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* Minimal bt_state subset matching firmware/bluetooth/bt.h */
+#define BT_HDR 9
+#define BT_TX_SIZE (BT_HDR + 400)
+#define BT_MTU 672
+#define PSM_SDP 0x0001
+#define PSM_RFCOMM 0x0003
+#define PSM_AVCTP 0x0017
+#define PSM_AVDTP 0x0019
+#define HFP_AG_CHANNEL 1
+#define OBEX_OPP_CHANNEL 2
+#define OBEX_MAX_PACKET 1024
+#define OBEX_NAME_MAX 96
+#define OBEX_PATH_MAX 384
+
+enum { T_AVDTP = 1 };
+enum { CHAN_OPEN, CHAN_DATA, CHAN_CLOSED };
+enum { RS_NONE, RS_W4_L2CAP, RS_W4_UA, RS_W4_SABM, RS_OPEN };
+enum { DLC_NONE, DLC_W4_PN, DLC_W4_UA, DLC_OPEN };
+
+struct l2cap_chan {
+    uint16_t lcid, rcid, psm, rmtu;
+    uint8_t state, flags, ident;
+};
+
+struct rfcomm {
+    struct l2cap_chan *l2;
+    uint8_t state;
+    bool initiator;
+    uint8_t dlc;
+    uint8_t dlci;
+    bool cfc;
+    uint8_t tx_credits, rx_credits;
+    uint16_t mtu;
+};
+
+struct hfp {
+    bool tried;
+    uint8_t hf_channel;
+    bool battery_ok;
+    uint8_t battery;
+};
+
+struct bt_obex {
+    bool ch_open;
+    bool connected;
+    bool receiving;
+    int fd;
+    uint16_t peer_max;
+    uint16_t rx_len;
+    uint16_t rx_want;
+    uint16_t rx_drop;
+    uint32_t obj_length;
+    uint32_t bytes_written;
+    uint32_t files_received;
+    char tmp_path[OBEX_PATH_MAX];
+    char final_path[OBEX_PATH_MAX];
+    char last_name[OBEX_NAME_MAX];
+    uint8_t rx[OBEX_MAX_PACKET];
+};
+
+struct bt_state {
+    bool usb;
+    struct l2cap_chan *sdp_query;
+    struct rfcomm rfcomm;
+    struct hfp hfp;
+    struct bt_obex obex;
+    uint8_t tx[BT_TX_SIZE];
+};
+
+static struct bt_state g_bt;
+static struct bt_state *bt = &g_bt;
+
+static inline uint16_t get_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static inline uint16_t get_be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static inline uint32_t get_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+static inline void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static inline void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static inline void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+/* Captured TX frames from either direct obex tests or rfcomm/sdp L2CAP */
+static uint8_t cap_rfcomm[16][256];
+static size_t cap_rfcomm_len[16];
+static int cap_rfcomm_cnt;
+static bool use_real_rfcomm;
+
+static uint8_t cap_l2cap[16][512];
+static size_t cap_l2cap_len[16];
+static int cap_l2cap_cnt;
+
+static int timer_avdtp_cancels;
+static int hfp_open_cnt, hfp_rx_cnt, hfp_closed_cnt;
+
+static void bt_timer(int t, long ticks)
+{
+    if (t == T_AVDTP && ticks == 0)
+        timer_avdtp_cancels++;
+}
+
+static struct l2cap_chan *l2cap_open(uint16_t psm) { (void)psm; return NULL; }
+static void l2cap_close(struct l2cap_chan *c) { (void)c; }
+
+static void l2cap_send(struct l2cap_chan *c, size_t len)
+{
+    (void)c;
+    assert(cap_l2cap_cnt < 16);
+    assert(len <= sizeof cap_l2cap[0]);
+    memcpy(cap_l2cap[cap_l2cap_cnt], bt->tx + BT_HDR, len);
+    cap_l2cap_len[cap_l2cap_cnt] = len;
+    cap_l2cap_cnt++;
+}
+
+static void hfp_sdp_done(void) {}
+static void hfp_open(void) { hfp_open_cnt++; }
+static void hfp_rx(const uint8_t *p, size_t len) { (void)p; (void)len; hfp_rx_cnt++; }
+static void hfp_closed(void) { hfp_closed_cnt++; }
+
+/* Forward declarations for obex.c <-> rfcomm.c */
+void obex_open(void);
+void obex_rx(const uint8_t *p, size_t len);
+void obex_closed(void);
+bool obex_active(void);
+
+static uint8_t *real_rfcomm_data(void);
+static void real_rfcomm_send(size_t len);
+
+static uint8_t direct_tx_buf[256];
+static uint8_t *rfcomm_data(void)
+{
+    return use_real_rfcomm ? real_rfcomm_data() : direct_tx_buf;
+}
+
+static void rfcomm_send(size_t len)
+{
+    if (use_real_rfcomm) {
+        real_rfcomm_send(len);
+        return;
+    }
+    assert(cap_rfcomm_cnt < 16);
+    assert(len <= sizeof cap_rfcomm[0]);
+    memcpy(cap_rfcomm[cap_rfcomm_cnt], direct_tx_buf, len);
+    cap_rfcomm_len[cap_rfcomm_cnt] = len;
+    cap_rfcomm_cnt++;
+}
+
+/* Include the real patched obex.c directly! */
+#include "obex.c"
+
+/* Include real patched rfcomm.c (renaming its public symbols so our mock hook
+ * can toggle between direct OBEX tests and full RFCOMM integration tests). */
+#define rfcomm_data real_rfcomm_data
+#define rfcomm_send real_rfcomm_send
+#define bt_h_included 1
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "rfcomm_body.inc"
+#undef rfcomm_data
+#undef rfcomm_send
+#include "sdp_body.inc"
+#pragma GCC diagnostic pop
+
+static void reset_env(void)
+{
+    memset(&g_bt, 0, sizeof g_bt);
+    g_bt.obex.fd = -1;
+    cap_rfcomm_cnt = 0;
+    cap_l2cap_cnt = 0;
+    timer_avdtp_cancels = 0;
+    hfp_open_cnt = hfp_rx_cnt = hfp_closed_cnt = 0;
+    use_real_rfcomm = false;
+}
+
+static size_t append_utf16_name(uint8_t *dst, const uint16_t *chars, size_t nchars, bool nul)
+{
+    size_t vlen = (nchars + (nul ? 1 : 0)) * 2;
+    dst[0] = 0x01; /* HDR_NAME */
+    put_be16(dst + 1, (uint16_t)(3 + vlen));
+    size_t off = 3;
+    for (size_t i = 0; i < nchars; i++) {
+        put_be16(dst + off, chars[i]);
+        off += 2;
+    }
+    if (nul) {
+        put_be16(dst + off, 0);
+        off += 2;
+    }
+    return off;
+}
+
+static size_t append_ascii_name(uint8_t *dst, const char *s)
+{
+    uint16_t tmp[128];
+    size_t n = strlen(s);
+    assert(n < 128);
+    for (size_t i = 0; i < n; i++)
+        tmp[i] = (uint8_t)s[i];
+    return append_utf16_name(dst, tmp, n, true);
+}
+
+static void feed_chunked(const uint8_t *pkt, size_t len, size_t chunk)
+{
+    for (size_t i = 0; i < len; i += chunk) {
+        size_t n = MIN(chunk, len - i);
+        obex_rx(pkt + i, n);
+    }
+}
+
+static void send_connect(uint16_t peer_max)
+{
+    uint8_t pkt[7] = { 0x80, 0x00, 0x07, 0x10, 0x00, (uint8_t)(peer_max >> 8), (uint8_t)peer_max };
+    feed_chunked(pkt, sizeof pkt, 3);
+}
+
+static void read_file_exact(const char *path, uint8_t *out, size_t expected_len)
+{
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t r = read(fd, out, expected_len + 16);
+    close(fd);
+    assert(r == (ssize_t)expected_len);
+}
+
+static void test_full_multipacket_put(void)
+{
+    reset_env();
+    obex_open();
+    assert(obex_active());
+    assert(timer_avdtp_cancels == 1);
+
+    send_connect(2048);
+    assert(cap_rfcomm_cnt == 1);
+    assert(cap_rfcomm_len[0] == 7);
+    assert(cap_rfcomm[0][0] == 0xa0);
+    assert(get_be16(cap_rfcomm[0] + 5) == OBEX_MAX_PACKET);
+
+    /* Packet 1: PUT with NAME + LENGTH + BODY */
+    uint8_t p1[256];
+    size_t off = 3;
+    off += append_ascii_name(p1 + off, "01 - Forever Young.mp3");
+    p1[off++] = 0xc3;
+    put_be32(p1 + off, 11);
+    off += 4;
+    p1[off++] = 0x48;
+    put_be16(p1 + off, 3 + 5);
+    off += 2;
+    memcpy(p1 + off, "hello", 5);
+    off += 5;
+    p1[0] = 0x02;
+    put_be16(p1 + 1, (uint16_t)off);
+    feed_chunked(p1, off, 13);
+    assert(cap_rfcomm_cnt == 2);
+    assert(cap_rfcomm[1][0] == 0x90); /* CONTINUE */
+
+    char final_path[400];
+    snprintf(final_path, sizeof final_path, "%s/01 - Forever Young.mp3", test_inbox_dir);
+    assert(!file_exists(final_path)); /* atomic: not committed yet */
+
+    /* Packet 2: PUT_FINAL with END_OF_BODY */
+    uint8_t p2[32];
+    off = 3;
+    p2[off++] = 0x49;
+    put_be16(p2 + off, 3 + 6);
+    off += 2;
+    memcpy(p2 + off, " world", 6);
+    off += 6;
+    p2[0] = 0x82;
+    put_be16(p2 + 1, (uint16_t)off);
+    feed_chunked(p2, off, 5);
+    assert(cap_rfcomm_cnt == 3);
+    assert(cap_rfcomm[2][0] == 0xa0); /* SUCCESS */
+
+    assert(file_exists(final_path));
+    uint8_t buf[32];
+    read_file_exact(final_path, buf, 11);
+    assert(memcmp(buf, "hello world", 11) == 0);
+    assert(g_bt.obex.files_received == 1);
+    assert(strcmp(g_bt.obex.last_name, "01 - Forever Young.mp3") == 0);
+
+    /* DISCONNECT */
+    uint8_t disc[3] = { 0x81, 0x00, 0x03 };
+    obex_rx(disc, sizeof disc);
+    assert(cap_rfcomm_cnt == 4);
+    assert(cap_rfcomm[3][0] == 0xa0);
+    obex_closed();
+    assert(!obex_active());
+}
+
+static void test_sanitization_and_dedup(void)
+{
+    reset_env();
+    obex_open();
+    send_connect(1024);
+
+    /* Path traversal + illegal FAT32 characters */
+    const char *inputs[] = {
+        "../../etc/passwd",
+        "C:\\Users\\bad:name*?<>|.mp3",
+        "...",
+    };
+    const char *expected[] = {
+        "passwd",
+        "bad_name_____.mp3",
+        "received.bin",
+    };
+
+    for (int i = 0; i < 3; i++) {
+        uint8_t pkt[256];
+        size_t off = 3;
+        off += append_ascii_name(pkt + off, inputs[i]);
+        pkt[off++] = 0x49;
+        put_be16(pkt + off, 3 + 2);
+        off += 2;
+        pkt[off++] = 'O';
+        pkt[off++] = 'K';
+        pkt[0] = 0x82;
+        put_be16(pkt + 1, (uint16_t)off);
+        cap_rfcomm_cnt = 0;
+        obex_rx(pkt, off);
+        assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xa0);
+        assert(strcmp(g_bt.obex.last_name, expected[i]) == 0);
+        char path[400];
+        snprintf(path, sizeof path, "%s/%s", test_inbox_dir, expected[i]);
+        assert(file_exists(path));
+    }
+
+    /* UTF-16BE non-ASCII name: "Café.flac" */
+    {
+        const uint16_t cafe[] = { 'C', 'a', 'f', 0x00e9, '.', 'f', 'l', 'a', 'c' };
+        uint8_t pkt[128];
+        size_t off = 3;
+        off += append_utf16_name(pkt + off, cafe, 9, true);
+        pkt[off++] = 0x49;
+        put_be16(pkt + off, 3 + 1);
+        off += 2;
+        pkt[off++] = 'Z';
+        pkt[0] = 0x82;
+        put_be16(pkt + 1, (uint16_t)off);
+        cap_rfcomm_cnt = 0;
+        obex_rx(pkt, off);
+        assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xa0);
+        assert(strcmp(g_bt.obex.last_name, "Caf\xc3\xa9.flac") == 0);
+    }
+
+    /* Duplicate filename disambiguation + zero-byte PUT_FINAL */
+    for (int i = 0; i < 2; i++) {
+        uint8_t pkt[128];
+        size_t off = 3;
+        off += append_ascii_name(pkt + off, "dup.mp3");
+        pkt[0] = 0x82;
+        put_be16(pkt + 1, (uint16_t)off);
+        cap_rfcomm_cnt = 0;
+        obex_rx(pkt, off);
+        assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xa0);
+    }
+    assert(strcmp(g_bt.obex.last_name, "dup_1.mp3") == 0);
+    char p1[400], p2[400];
+    snprintf(p1, sizeof p1, "%s/dup.mp3", test_inbox_dir);
+    snprintf(p2, sizeof p2, "%s/dup_1.mp3", test_inbox_dir);
+    assert(file_exists(p1) && file_exists(p2));
+    obex_closed();
+}
+
+static void test_abort_usb_oversized_and_unknown(void)
+{
+    reset_env();
+    obex_open();
+    send_connect(1024);
+
+    /* Start PUT, then ABORT: verify .obex_rx.part is deleted */
+    uint8_t pkt[128];
+    size_t off = 3;
+    off += append_ascii_name(pkt + off, "aborted.mp3");
+    pkt[off++] = 0x48;
+    put_be16(pkt + off, 3 + 4);
+    off += 2;
+    memcpy(pkt + off, "data", 4);
+    off += 4;
+    pkt[0] = 0x02;
+    put_be16(pkt + 1, (uint16_t)off);
+    cap_rfcomm_cnt = 0;
+    obex_rx(pkt, off);
+    assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0x90);
+
+    char tmp_path[400];
+    snprintf(tmp_path, sizeof tmp_path, "%s/.obex_rx.part", test_inbox_dir);
+    assert(file_exists(tmp_path));
+
+    uint8_t abt[3] = { 0xff, 0x00, 0x03 };
+    obex_rx(abt, sizeof abt);
+    assert(cap_rfcomm_cnt == 2 && cap_rfcomm[1][0] == 0xa0);
+    assert(!file_exists(tmp_path));
+    assert(g_bt.obex.files_received == 0);
+
+    /* USB active guard */
+    g_bt.usb = true;
+    cap_rfcomm_cnt = 0;
+    obex_rx(pkt, off);
+    assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xd3); /* SERVICE_UNAVAILABLE */
+    assert(!file_exists(tmp_path));
+    g_bt.usb = false;
+
+    /* Unsupported GET opcode */
+    uint8_t get_op[3] = { 0x83, 0x00, 0x03 };
+    cap_rfcomm_cnt = 0;
+    obex_rx(get_op, sizeof get_op);
+    assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xd1); /* NOT_IMPLEMENTED */
+
+    /* Oversized packet (length 1100 > 1024) followed by valid DISCONNECT */
+    uint8_t big[1100];
+    memset(big, 0x41, sizeof big);
+    big[0] = 0x02;
+    put_be16(big + 1, sizeof big);
+    cap_rfcomm_cnt = 0;
+    feed_chunked(big, sizeof big, 127);
+    assert(cap_rfcomm_cnt == 1 && cap_rfcomm[0][0] == 0xcd); /* ENTITY_TOO_LARGE */
+
+    uint8_t disc[3] = { 0x81, 0x00, 0x03 };
+    obex_rx(disc, sizeof disc);
+    assert(cap_rfcomm_cnt == 2 && cap_rfcomm[1][0] == 0xa0);
+    obex_closed();
+}
+
+static void test_sdp_and_rfcomm_integration(void)
+{
+    reset_env();
+    use_real_rfcomm = true;
+
+    struct l2cap_chan sdp_c = { .lcid = 0x40, .rcid = 0x40, .psm = PSM_SDP, .rmtu = 672, .state = 3 };
+
+    /* 1. SDP ServiceSearchAttributeRequest for UUID_OBEX_OBJECT_PUSH (0x1105) */
+    const uint8_t sdp_opp_req[] = {
+        0x06, 0x00, 0x01, 0x00, 0x0f,   /* PDU=6, TID=1, param_len=15 */
+        0x35, 0x03, 0x19, 0x11, 0x05,   /* SEQ(3), UUID16(0x1105) */
+        0x01, 0x80,                     /* max attr byte count = 384 */
+        0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff, /* SEQ(5), range 0x0000..0xffff */
+        0x00                            /* continuation = 0 */
+    };
+    sdp_event(&sdp_c, CHAN_DATA, sdp_opp_req, sizeof sdp_opp_req);
+    assert(cap_l2cap_cnt == 1);
+    assert(cap_l2cap[0][0] == 0x07); /* SDP_SEARCH_ATTR_RSP */
+    /* Must contain UUID_RFCOMM + OBEX_OPP_CHANNEL (2) and UUID_OBEX (0x0008) */
+    const uint8_t want_rfcomm[] = { 0x19, 0x00, 0x03, 0x08, OBEX_OPP_CHANNEL };
+    const uint8_t want_obex[] = { 0x19, 0x00, 0x08 };
+    bool found_rfcomm = false, found_obex = false;
+    for (size_t i = 0; i + sizeof want_rfcomm <= cap_l2cap_len[0]; i++)
+        if (!memcmp(cap_l2cap[0] + i, want_rfcomm, sizeof want_rfcomm))
+            found_rfcomm = true;
+    for (size_t i = 0; i + sizeof want_obex <= cap_l2cap_len[0]; i++)
+        if (!memcmp(cap_l2cap[0] + i, want_obex, sizeof want_obex))
+            found_obex = true;
+    assert(found_rfcomm && found_obex);
+
+    /* 2. SDP PublicBrowseRoot (0x1002) full scan exercises LIST_SIZE = 416 */
+    cap_l2cap_cnt = 0;
+    const uint8_t sdp_all_req[] = {
+        0x06, 0x00, 0x02, 0x00, 0x0f,
+        0x35, 0x03, 0x19, 0x10, 0x02,   /* PublicBrowseRoot */
+        0x01, 0x90,                     /* max = 400 */
+        0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff,
+        0x00
+    };
+    sdp_event(&sdp_c, CHAN_DATA, sdp_all_req, sizeof sdp_all_req);
+    assert(cap_l2cap_cnt == 1);
+    assert(cap_l2cap[0][0] == 0x07);
+
+    /* 3. RFCOMM session opening OBEX_OPP_CHANNEL (dlci = 4) and sending CONNECT */
+    struct l2cap_chan rf_c = { .lcid = 0x41, .rcid = 0x41, .psm = PSM_RFCOMM, .rmtu = 672, .state = 3 };
+    rfcomm_event(&rf_c, CHAN_OPEN, NULL, 0);
+
+    /* Remote initiator sends SABM(dlci=0) */
+    uint8_t sabm0[4] = { 0x03, 0x3f, 0x01, 0 };
+    sabm0[3] = fcs(sabm0, 3);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, sabm0, sizeof sabm0);
+    assert(cap_l2cap_cnt == 1 && (cap_l2cap[0][1] & ~0x10) == 0x63); /* UA */
+
+    /* Remote initiator sends MCC_PN for dlci=4 (channel 2) with CFC */
+    uint8_t pn[14] = {
+        0x03, 0xef, (uint8_t)((10 << 1) | 1),
+        0x83, (uint8_t)((8 << 1) | 1),
+        4, 0xf0, 7, 0, 127, 0, 0, 7,
+        0
+    };
+    pn[13] = fcs(pn, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, pn, sizeof pn);
+    assert(cap_l2cap_cnt == 1);
+
+    /* Remote initiator sends SABM(dlci=4) */
+    uint8_t sabm4[4] = { (uint8_t)(0x03 | (4 << 2)), 0x3f, 0x01, 0 };
+    sabm4[3] = fcs(sabm4, 3);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, sabm4, sizeof sabm4);
+    assert(obex_active());
+    assert(hfp_open_cnt == 0);
+
+    /* Remote sends UIH(dlci=4) containing OBEX CONNECT */
+    uint8_t uih[11] = {
+        (uint8_t)(0x03 | (4 << 2)), 0xef, (uint8_t)((7 << 1) | 1),
+        0x80, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00,
+        0
+    };
+    uih[10] = fcs(uih, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, uih, sizeof uih);
+    assert(cap_l2cap_cnt == 1);
+    assert(g_bt.obex.connected);
+    /* Verify OBEX 0xA0 CONNECT response inside returned RFCOMM UIH frame */
+    const uint8_t *rf = cap_l2cap[0];
+    size_t rflen = cap_l2cap_len[0];
+    size_t hdr = (rf[1] & 0x10) ? 4 : 3; /* credit byte if P/F set */
+    assert(rflen >= hdr + 7 + 1);
+    assert(rf[hdr] == 0xa0);
+    assert(get_be16(rf + hdr + 5) == OBEX_MAX_PACKET);
+
+    /* Close RFCOMM L2CAP channel */
+    rfcomm_event(&rf_c, CHAN_CLOSED, NULL, 0);
+    assert(!obex_active());
+    assert(hfp_closed_cnt == 0);
+}
+
+int main(void)
+{
+    snprintf(test_root, sizeof test_root, "/tmp/bt-obex-test-XXXXXX");
+    assert(mkdtemp(test_root) != NULL);
+    snprintf(test_music_dir, sizeof test_music_dir, "%s/Music", test_root);
+    snprintf(test_inbox_dir, sizeof test_inbox_dir, "%s/Music/Bluetooth", test_root);
+
+    test_full_multipacket_put();
+    test_sanitization_and_dedup();
+    test_abort_usb_oversized_and_unknown();
+    test_sdp_and_rfcomm_integration();
+
+    printf("ALL BT-OBEX TESTS PASSED\n");
+    return 0;
+}

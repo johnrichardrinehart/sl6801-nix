@@ -1,0 +1,857 @@
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index 785b2ac..2d033a4 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -581,6 +581,9 @@ bluetooth/avdtp.c
+ bluetooth/avrcp.c
+ bluetooth/rfcomm.c
+ bluetooth/hfp.c
++#ifdef HAVE_BLUETOOTH_OBEX
++bluetooth/obex.c
++#endif
+ #ifdef HAVE_BLUETOOTH_HID
+ bluetooth/hid.c
+ #endif
+diff --git a/firmware/bluetooth/avdtp.c b/firmware/bluetooth/avdtp.c
+index f48a04b..bddc41f 100644
+--- a/firmware/bluetooth/avdtp.c
++++ b/firmware/bluetooth/avdtp.c
+@@ -650,10 +650,19 @@ void avdtp_link_secured(void)
+     if (bt->av.sig)
+         return;
+     bt->av.retries = 0;
+-    if (bt->link.flags & LF_OUTGOING)
++    if (bt->link.flags & LF_OUTGOING) {
+         open_sig();
+-    else
++    } else {
++#ifdef HAVE_BLUETOOTH_OBEX
++        /* Inbound phones (major 0x02) and computers (major 0x01) connect for
++         * OBEX file push rather than A2DP; do not force outbound AVDTP and
++         * drop their ACL link when they decline. */
++        uint8_t major = (bt->link.cod >> 8) & 0x1f;
++        if (obex_active() || major == 0x01 || major == 0x02)
++            return;
++#endif
+         bt_timer(T_AVDTP, SINK_OPEN_WAIT);
++    }
+ }
+ 
+ void avdtp_timer(int t)
+@@ -662,6 +671,8 @@ void avdtp_timer(int t)
+     if (t == T_SUSPEND) {
+         if (!a->want && a->state == ST_STREAMING && !a->pending)
+             av_cmd_seid(AV_SUSPEND);
++    } else if (obex_active()) {
++        return;
+     } else if ((a->pending == AV_DISCOVER || a->pending == AV_GET_CAPS) &&
+                a->retries < SIG_RETRIES) {
+         /* a query changes nothing: ask again (at the range edge a DISCOVER
+diff --git a/firmware/bluetooth/bt.h b/firmware/bluetooth/bt.h
+index 56f224b..1f3986a 100644
+--- a/firmware/bluetooth/bt.h
++++ b/firmware/bluetooth/bt.h
+@@ -236,6 +236,31 @@ struct hfp {
+     char line[HFP_LINE_MAX];
+ };
+ 
++#ifdef HAVE_BLUETOOTH_OBEX
++/* OBEX Object Push server (obex.c) */
++#define OBEX_OPP_CHANNEL    2       /* our RFCOMM server channel (SDP record) */
++#define OBEX_MAX_PACKET     1024    /* advertised Max OBEX Packet Length */
++#define OBEX_NAME_MAX       96      /* sanitized UTF-8 basename + NUL */
++#define OBEX_PATH_MAX       144     /* /Music/Bluetooth/<name>.part + NUL */
++struct bt_obex {
++    bool ch_open;                   /* RFCOMM OBEX channel is up */
++    bool connected;                 /* OBEX CONNECT completed */
++    bool receiving;                 /* PUT in progress */
++    int fd;                         /* open temporary file, -1 if none */
++    uint16_t peer_max;              /* peer's max OBEX packet length */
++    uint16_t rx_len;                /* bytes collected in rx[] */
++    uint16_t rx_want;               /* total OBEX packet length from header */
++    uint16_t rx_drop;               /* trailing bytes to discard on oversized pkt */
++    uint32_t obj_length;            /* LENGTH header if sent, else 0 */
++    uint32_t bytes_written;         /* bytes written to current file */
++    uint32_t files_received;        /* completed transfers since power-on */
++    char tmp_path[OBEX_PATH_MAX];   /* temporary .part file path */
++    char final_path[OBEX_PATH_MAX]; /* destination path on commit */
++    char last_name[OBEX_NAME_MAX];  /* last completed filename */
++    uint8_t rx[OBEX_MAX_PACKET];    /* OBEX packet reassembly buffer */
++};
++#endif
++
+ /* HID host (hid.c): the input device's channels and the keys it holds
+  * (K_* bits) */
+ struct hid {
+@@ -315,6 +340,9 @@ struct bt_state {
+     struct avrcp avrcp;
+     struct rfcomm rfcomm;
+     struct hfp hfp;
++#ifdef HAVE_BLUETOOTH_OBEX
++    struct bt_obex obex;
++#endif
+ #ifdef HAVE_BLUETOOTH_HID
+     struct hid hid;
+ #endif
+@@ -414,6 +442,16 @@ void hfp_open(void);
+ void hfp_rx(const uint8_t *p, size_t len);
+ void hfp_closed(void);
+ 
++/* obex.c */
++#ifdef HAVE_BLUETOOTH_OBEX
++void obex_open(void);
++void obex_rx(const uint8_t *p, size_t len);
++void obex_closed(void);
++bool obex_active(void);
++#else
++#define obex_active()       false
++#endif
++
+ /* hid.c */
+ #ifdef HAVE_BLUETOOTH_HID
+ bool hid_device(void);              /* the link is to an input device */
+diff --git a/firmware/bluetooth/debug.c b/firmware/bluetooth/debug.c
+index 2124e42..67c60fd 100644
+--- a/firmware/bluetooth/debug.c
++++ b/firmware/bluetooth/debug.c
+@@ -95,6 +95,15 @@ static void profile_info(const struct bt_state *s, bt_dbg_line_fn line)
+     }
+     if (s->link.state == LINK_UP && s->hfp.battery_ok)
+         line("Headset battery: %u%%", s->hfp.battery);
++#ifdef HAVE_BLUETOOTH_OBEX
++    if (s->obex.receiving)
++        line("OBEX rx: %lu B", (unsigned long)s->obex.bytes_written);
++    else if (s->obex.files_received)
++        line("OBEX: %lu (%s)", (unsigned long)s->obex.files_received,
++             s->obex.last_name);
++    else if (s->obex.ch_open)
++        line("OBEX: %s", s->obex.connected ? "connected" : "open");
++#endif
+ #ifdef HAVE_BLUETOOTH_HID
+     if (s->hid.ctrl || s->hid.intr)
+         line("HID: %s, keys %04x", s->hid.up ? "up" : "opening",
+diff --git a/firmware/bluetooth/hci.c b/firmware/bluetooth/hci.c
+index f1ac816..1e20c16 100644
+--- a/firmware/bluetooth/hci.c
++++ b/firmware/bluetooth/hci.c
+@@ -101,6 +101,9 @@
+ /* Parameter values */
+ #define SCAN_ENABLE_NONE        0x00
+ #define SCAN_ENABLE_PAGE        0x02    /* page scan only: not discoverable */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define SCAN_ENABLE_INQ_PAGE    0x03    /* inquiry + page scan: discoverable */
++#endif
+ #define SSP_MODE_ON             0x01
+ #define INQUIRY_MODE_EIR        0x02    /* EIR results: names without paging */
+ #define PAGE_TIMEOUT            0x2000  /* x 0.625 ms: 5.12 s */
+@@ -146,7 +149,11 @@
+ #else
+ #define LOCAL_NAME      "Rockbox " MODEL_NAME
+ #endif
++#ifdef HAVE_BLUETOOTH_OBEX
++#define LOCAL_COD       0x30041c    /* audio + object transfer; A/V, portable audio */
++#else
+ #define LOCAL_COD       0x20041c    /* audio service; A/V, portable audio */
++#endif
+ 
+ /* Driver context: credits come back without waiting for the thread.
+  * p is the H4 packet: [BT_H4_EVT][code][parameter length][parameters].
+@@ -370,7 +377,11 @@ void hci_acl(const uint8_t *p, size_t len)
+  * every 0.6 s), and one link is all we take: connectable only without one */
+ static void set_connectable(bool on)
+ {
++#ifdef HAVE_BLUETOOTH_OBEX
++    uint8_t p = on ? SCAN_ENABLE_INQ_PAGE : SCAN_ENABLE_NONE;
++#else
+     uint8_t p = on ? SCAN_ENABLE_PAGE : SCAN_ENABLE_NONE;
++#endif
+     hci_cmd(OP_WRITE_SCAN_ENABLE, &p, 1);
+ }
+ 
+diff --git a/firmware/bluetooth/obex.c b/firmware/bluetooth/obex.c
+new file mode 100644
+index 0000000..2bf99d5
+--- /dev/null
++++ b/firmware/bluetooth/obex.c
+@@ -0,0 +1,488 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* OBEX Object Push Profile (IrOBEX 1.2 / OPP 1.2) server over RFCOMM.
++ *
++ * Accepts inbound OBEX CONNECT, PUT (single or multi-packet), ABORT and
++ * DISCONNECT on OBEX_OPP_CHANNEL. Incoming objects stream to a temporary
++ * file under OBEX_INBOX_DIR and are renamed into place on PUT_FINAL so
++ * aborted or dropped links never leave corrupt tracks in the library.
++ *
++ * All state lives in bt->obex (allocated with struct bt_state); no heap
++ * allocations occur during transfer. */
++#ifndef OBEX_HOST_TEST
++#include "bt.h"
++#include <stdio.h>
++#include <string.h>
++#include "dir.h"
++#include "file.h"
++#include "string-extra.h"
++#include "system.h"
++#endif
++
++/* Destination root (also overridable in host unit tests) */
++#ifndef OBEX_ROOT_DIR
++#define OBEX_ROOT_DIR       "/Music"
++#endif
++#ifndef OBEX_INBOX_DIR
++#define OBEX_INBOX_DIR      "/Music/Bluetooth"
++#endif
++#define OBEX_TMP_NAME       ".obex_rx.part"
++#define OBEX_DEFAULT_NAME   "received.bin"
++
++/* IrOBEX version & opcodes */
++#define OBEX_VERSION        0x10    /* OBEX 1.0 wire version (used by 1.2/1.5) */
++#define OBEX_OP_CONNECT     0x80
++#define OBEX_OP_DISCONNECT  0x81
++#define OBEX_OP_PUT         0x02
++#define OBEX_OP_PUT_FINAL   0x82
++#define OBEX_OP_ABORT       0xff
++
++/* IrOBEX response codes (final bit 0x80 set) */
++#define OBEX_RSP_CONTINUE   0x90
++#define OBEX_RSP_SUCCESS    0xa0
++#define OBEX_RSP_BAD_REQ    0xc0
++#define OBEX_RSP_TOO_LARGE  0xcd
++#define OBEX_RSP_SERVER_ERR 0xd0
++#define OBEX_RSP_NOT_IMPL   0xd1
++#define OBEX_RSP_UNAVAIL    0xd3
++
++/* IrOBEX header identifiers */
++#define HDR_ENC_MASK        0xc0
++#define HDR_ENC_UNICODE     0x00    /* 2-byte length (incl. 3-byte hdr) */
++#define HDR_ENC_BYTES       0x40    /* 2-byte length (incl. 3-byte hdr) */
++#define HDR_ENC_BYTE1       0x80    /* 1-byte value */
++#define HDR_ENC_BYTE4       0xc0    /* 4-byte value */
++
++#define HDR_NAME            0x01
++#define HDR_BODY            0x48
++#define HDR_END_OF_BODY     0x49
++#define HDR_LENGTH          0xc3
++
++#define OBEX_HDR_LEN        3
++#define OBEX_CONNECT_LEN    7
++#define OBEX_MIN_MTU        255
++
++static void send_rsp(uint8_t code)
++{
++    uint8_t *o = rfcomm_data();
++    o[0] = code;
++    put_be16(o + 1, OBEX_HDR_LEN);
++    rfcomm_send(OBEX_HDR_LEN);
++}
++
++static void send_connect_rsp(uint8_t code)
++{
++    uint8_t *o = rfcomm_data();
++    o[0] = code;
++    put_be16(o + 1, OBEX_CONNECT_LEN);
++    o[3] = OBEX_VERSION;
++    o[4] = 0x00;
++    put_be16(o + 5, OBEX_MAX_PACKET);
++    rfcomm_send(OBEX_CONNECT_LEN);
++}
++
++static void abort_transfer(struct bt_obex *o)
++{
++    if (o->fd >= 0) {
++        close(o->fd);
++        o->fd = -1;
++    }
++    if (o->tmp_path[0]) {
++        remove(o->tmp_path);
++        o->tmp_path[0] = '\0';
++    }
++    o->final_path[0] = '\0';
++    o->receiving = false;
++    o->obj_length = 0;
++    o->bytes_written = 0;
++}
++
++static bool is_bad_fat_char(uint8_t c)
++{
++    return c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == ':' ||
++           c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' ||
++           c == '*';
++}
++
++/* Decode an OBEX UTF-16BE NAME value into a sanitized UTF-8 basename safe
++ * for FAT32. Strips directory prefixes, replaces illegal characters, trims
++ * leading/trailing dots and spaces, and falls back to OBEX_DEFAULT_NAME. */
++static void sanitize_utf16_name(const uint8_t *src, size_t src_len,
++                                char *dst, size_t dst_cap)
++{
++    char raw[OBEX_NAME_MAX];
++    size_t rlen = 0;
++
++    /* Walk UTF-16BE pairs; keep only the final path component */
++    for (size_t i = 0; i + 1 < src_len; i += 2) {
++        uint16_t cp = get_be16(src + i);
++        if (cp == 0)
++            break;
++        if (cp == '/' || cp == '\\') {
++            rlen = 0;
++            continue;
++        }
++        if (cp >= 0xd800 && cp <= 0xdfff)
++            cp = '_';
++
++        uint8_t utf8[3];
++        size_t ulen;
++        if (cp < 0x80) {
++            utf8[0] = is_bad_fat_char((uint8_t)cp) ? '_' : (uint8_t)cp;
++            ulen = 1;
++        } else if (cp < 0x800) {
++            utf8[0] = (uint8_t)(0xc0 | (cp >> 6));
++            utf8[1] = (uint8_t)(0x80 | (cp & 0x3f));
++            ulen = 2;
++        } else {
++            utf8[0] = (uint8_t)(0xe0 | (cp >> 12));
++            utf8[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3f));
++            utf8[2] = (uint8_t)(0x80 | (cp & 0x3f));
++            ulen = 3;
++        }
++        if (rlen + ulen >= sizeof raw)
++            break;
++        memcpy(raw + rlen, utf8, ulen);
++        rlen += ulen;
++    }
++
++    size_t start = 0;
++    while (start < rlen && (raw[start] == ' ' || raw[start] == '.'))
++        start++;
++    while (rlen > start && (raw[rlen - 1] == ' ' || raw[rlen - 1] == '.'))
++        rlen--;
++
++    size_t n = rlen - start;
++    if (n == 0 || n >= dst_cap) {
++        if (n == 0) {
++            strlcpy(dst, OBEX_DEFAULT_NAME, dst_cap);
++            return;
++        }
++        n = dst_cap - 1;
++        /* Avoid cutting inside a multi-byte UTF-8 sequence */
++        while (n > 0 && ((uint8_t)raw[start + n] & 0xc0) == 0x80)
++            n--;
++        if (n == 0) {
++            strlcpy(dst, OBEX_DEFAULT_NAME, dst_cap);
++            return;
++        }
++    }
++    memcpy(dst, raw + start, n);
++    dst[n] = '\0';
++}
++
++/* Pick a non-colliding destination path under OBEX_INBOX_DIR. */
++static bool choose_final_path(const char *name, char *out, size_t cap)
++{
++    int n = snprintf(out, cap, "%s/%s", OBEX_INBOX_DIR, name);
++    if (n < 0 || (size_t)n >= cap)
++        return false;
++    if (!file_exists(out))
++        return true;
++
++    const char *dot = strrchr(name, '.');
++    size_t stem_len = dot && dot != name ? (size_t)(dot - name) : strlen(name);
++    const char *ext = dot && dot != name ? dot : "";
++
++    for (unsigned idx = 1; idx <= 999; idx++) {
++        char suffix[8];
++        snprintf(suffix, sizeof suffix, "_%u", idx);
++        size_t max_stem = cap - strlen(OBEX_INBOX_DIR) - 1 -
++                          strlen(suffix) - strlen(ext) - 1;
++        size_t keep = MIN(stem_len, max_stem);
++        while (keep > 0 && ((uint8_t)name[keep] & 0xc0) == 0x80)
++            keep--;
++        n = snprintf(out, cap, "%s/%.*s%s%s", OBEX_INBOX_DIR,
++                     (int)keep, name, suffix, ext);
++        if (n > 0 && (size_t)n < cap && !file_exists(out))
++            return true;
++    }
++    return false;
++}
++
++static bool ensure_open_file(struct bt_obex *o)
++{
++    if (o->fd >= 0)
++        return true;
++    mkdir(OBEX_ROOT_DIR);
++    mkdir(OBEX_INBOX_DIR);
++    if (!o->final_path[0]) {
++        if (!choose_final_path(OBEX_DEFAULT_NAME, o->final_path,
++                               sizeof o->final_path))
++            return false;
++    }
++    int tn = snprintf(o->tmp_path, sizeof o->tmp_path, "%s/%s",
++                      OBEX_INBOX_DIR, OBEX_TMP_NAME);
++    if (tn < 0 || (size_t)tn >= sizeof o->tmp_path) {
++        o->tmp_path[0] = '\0';
++        return false;
++    }
++    o->fd = open(o->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++    if (o->fd < 0) {
++        o->tmp_path[0] = '\0';
++        return false;
++    }
++    return true;
++}
++
++static bool write_all(int fd, const uint8_t *p, size_t len)
++{
++    while (len) {
++        ssize_t w = write(fd, p, len);
++        if (w <= 0)
++            return false;
++        p += (size_t)w;
++        len -= (size_t)w;
++    }
++    return true;
++}
++
++static void handle_connect(struct bt_obex *o, const uint8_t *pkt, size_t len)
++{
++    if (len < OBEX_CONNECT_LEN) {
++        send_rsp(OBEX_RSP_BAD_REQ);
++        return;
++    }
++    abort_transfer(o);
++    uint16_t peer_max = get_be16(pkt + 5);
++    o->peer_max = peer_max < OBEX_MIN_MTU ? OBEX_MIN_MTU : peer_max;
++    o->connected = true;
++    logf("bt: obex connect (peer mtu %u)", o->peer_max);
++    send_connect_rsp(OBEX_RSP_SUCCESS);
++}
++
++static void handle_disconnect(struct bt_obex *o)
++{
++    abort_transfer(o);
++    o->connected = false;
++    logf("bt: obex disconnect");
++    send_rsp(OBEX_RSP_SUCCESS);
++}
++
++static void handle_abort(struct bt_obex *o)
++{
++    abort_transfer(o);
++    logf("bt: obex abort");
++    send_rsp(OBEX_RSP_SUCCESS);
++}
++
++static void handle_put(struct bt_obex *o, uint8_t op, const uint8_t *pkt,
++                       size_t len)
++{
++    if (!o->connected) {
++        send_rsp(OBEX_RSP_BAD_REQ);
++        return;
++    }
++    if (bt->usb) {
++        abort_transfer(o);
++        send_rsp(OBEX_RSP_UNAVAIL);
++        return;
++    }
++
++    size_t off = OBEX_HDR_LEN;
++    bool has_body = false;
++
++    while (off < len) {
++        uint8_t id = pkt[off];
++        uint8_t enc = id & HDR_ENC_MASK;
++        size_t hlen;
++        const uint8_t *val;
++        size_t vlen;
++
++        if (enc == HDR_ENC_UNICODE || enc == HDR_ENC_BYTES) {
++            if (off + OBEX_HDR_LEN > len)
++                goto bad_req;
++            hlen = get_be16(pkt + off + 1);
++            if (hlen < OBEX_HDR_LEN || off + hlen > len)
++                goto bad_req;
++            val = pkt + off + OBEX_HDR_LEN;
++            vlen = hlen - OBEX_HDR_LEN;
++        } else if (enc == HDR_ENC_BYTE1) {
++            if (off + 2 > len)
++                goto bad_req;
++            hlen = 2;
++            val = pkt + off + 1;
++            vlen = 1;
++        } else {
++            if (off + 5 > len)
++                goto bad_req;
++            hlen = 5;
++            val = pkt + off + 1;
++            vlen = 4;
++        }
++
++        if (id == HDR_NAME && !o->receiving) {
++            char name[OBEX_NAME_MAX];
++            sanitize_utf16_name(val, vlen, name, sizeof name);
++            if (!choose_final_path(name, o->final_path, sizeof o->final_path))
++                goto server_err;
++            logf("bt: obex put \"%s\"", name);
++        } else if (id == HDR_LENGTH) {
++            o->obj_length = get_be32(val);
++        } else if (id == HDR_BODY || id == HDR_END_OF_BODY) {
++            has_body = true;
++            o->receiving = true;
++            if (!ensure_open_file(o))
++                goto server_err;
++            if (vlen && !write_all(o->fd, val, vlen))
++                goto server_err;
++            o->bytes_written += (uint32_t)vlen;
++        }
++        off += hlen;
++    }
++
++    if (op == OBEX_OP_PUT_FINAL) {
++        if (!has_body && o->fd < 0) {
++            /* Zero-byte file PUT_FINAL without a BODY header */
++            o->receiving = true;
++            if (!ensure_open_file(o))
++                goto server_err;
++        }
++        int fd = o->fd;
++        o->fd = -1;
++        if (close(fd) != 0)
++            goto server_err;
++        if (rename(o->tmp_path, o->final_path) != 0)
++            goto server_err;
++        const char *base = strrchr(o->final_path, '/');
++        if (base)
++            strlcpy(o->last_name, base + 1, sizeof o->last_name);
++        o->tmp_path[0] = '\0';
++        o->final_path[0] = '\0';
++        o->receiving = false;
++        o->files_received++;
++        logf("bt: obex saved %s (%lu B)", o->last_name,
++             (unsigned long)o->bytes_written);
++        o->obj_length = 0;
++        o->bytes_written = 0;
++        send_rsp(OBEX_RSP_SUCCESS);
++        return;
++    }
++
++    o->receiving = true;
++    send_rsp(OBEX_RSP_CONTINUE);
++    return;
++
++bad_req:
++    abort_transfer(o);
++    send_rsp(OBEX_RSP_BAD_REQ);
++    return;
++
++server_err:
++    abort_transfer(o);
++    send_rsp(OBEX_RSP_SERVER_ERR);
++}
++
++static void dispatch_packet(struct bt_obex *o, const uint8_t *pkt, size_t len)
++{
++    uint8_t op = pkt[0];
++    switch (op) {
++    case OBEX_OP_CONNECT:
++        handle_connect(o, pkt, len);
++        break;
++    case OBEX_OP_DISCONNECT:
++        handle_disconnect(o);
++        break;
++    case OBEX_OP_ABORT:
++        handle_abort(o);
++        break;
++    case OBEX_OP_PUT:
++    case OBEX_OP_PUT_FINAL:
++        handle_put(o, op, pkt, len);
++        break;
++    default:
++        send_rsp(OBEX_RSP_NOT_IMPL);
++        break;
++    }
++}
++
++void obex_open(void)
++{
++    struct bt_obex *o = &bt->obex;
++    uint32_t prev_files = o->files_received;
++    char prev_name[OBEX_NAME_MAX];
++    memcpy(prev_name, o->last_name, sizeof prev_name);
++
++    memset(o, 0, sizeof *o);
++    o->fd = -1;
++    o->ch_open = true;
++    o->files_received = prev_files;
++    memcpy(o->last_name, prev_name, sizeof prev_name);
++
++    /* Cancel pending outbound AVDTP probe for inbound phone/PC links */
++    bt_timer(T_AVDTP, 0);
++    logf("bt: obex channel open");
++}
++
++void obex_closed(void)
++{
++    struct bt_obex *o = &bt->obex;
++    abort_transfer(o);
++    o->ch_open = false;
++    o->connected = false;
++    o->rx_len = 0;
++    o->rx_want = 0;
++    o->rx_drop = 0;
++    logf("bt: obex channel closed");
++}
++
++bool obex_active(void)
++{
++    return bt && bt->obex.ch_open;
++}
++
++void obex_rx(const uint8_t *p, size_t len)
++{
++    struct bt_obex *o = &bt->obex;
++    if (!o->ch_open)
++        return;
++
++    while (len) {
++        if (o->rx_drop) {
++            size_t drop = MIN(len, (size_t)o->rx_drop);
++            o->rx_drop -= (uint16_t)drop;
++            p += drop;
++            len -= drop;
++            continue;
++        }
++        if (o->rx_len < OBEX_HDR_LEN) {
++            size_t need = OBEX_HDR_LEN - o->rx_len;
++            size_t take = MIN(len, need);
++            memcpy(o->rx + o->rx_len, p, take);
++            o->rx_len += (uint16_t)take;
++            p += take;
++            len -= take;
++            if (o->rx_len < OBEX_HDR_LEN)
++                return;
++            o->rx_want = get_be16(o->rx + 1);
++            if (o->rx_want < OBEX_HDR_LEN) {
++                o->rx_len = 0;
++                o->rx_want = 0;
++                abort_transfer(o);
++                send_rsp(OBEX_RSP_BAD_REQ);
++                return;
++            }
++            if (o->rx_want > OBEX_MAX_PACKET) {
++                o->rx_drop = (uint16_t)(o->rx_want - OBEX_HDR_LEN);
++                o->rx_len = 0;
++                o->rx_want = 0;
++                abort_transfer(o);
++                send_rsp(OBEX_RSP_TOO_LARGE);
++                continue;
++            }
++        }
++
++        size_t rem = o->rx_want - o->rx_len;
++        size_t take = MIN(len, rem);
++        memcpy(o->rx + o->rx_len, p, take);
++        o->rx_len += (uint16_t)take;
++        p += take;
++        len -= take;
++
++        if (o->rx_len == o->rx_want) {
++            uint16_t pkt_len = o->rx_want;
++            o->rx_len = 0;
++            o->rx_want = 0;
++            dispatch_packet(o, o->rx, pkt_len);
++        }
++    }
++}
+diff --git a/firmware/bluetooth/rfcomm.c b/firmware/bluetooth/rfcomm.c
+index c5782c3..eb6d55e 100644
+--- a/firmware/bluetooth/rfcomm.c
++++ b/firmware/bluetooth/rfcomm.c
+@@ -182,14 +182,32 @@ static void msc_send(void)
+     mcc_send(MCC_MSC, true, MSC_LEN);
+ }
+ 
++/* True when the active inbound DLC is our OBEX Object Push server channel */
++static bool is_obex_dlci(const struct rfcomm *r, uint8_t dlci)
++{
++#ifdef HAVE_BLUETOOTH_OBEX
++    return !r->initiator && (dlci >> 1) == OBEX_OPP_CHANNEL;
++#else
++    (void)r;
++    (void)dlci;
++    return false;
++#endif
++}
++
+ /* The data channel is up, by either side: tell the remote our modem
+- * status, then hfp.c */
++ * status, then hfp.c or obex.c */
+ static void dlc_opened(void)
+ {
+     struct rfcomm *r = &bt->rfcomm;
+     r->dlc = DLC_OPEN;
+     msc_send();
+     logf("bt: rfcomm dlci %u open%s", r->dlci, r->cfc ? ", credits" : "");
++#ifdef HAVE_BLUETOOTH_OBEX
++    if (is_obex_dlci(r, r->dlci)) {
++        obex_open();
++        return;
++    }
++#endif
+     hfp_open();
+ }
+ 
+@@ -198,9 +216,17 @@ static void session_reset(void)
+ {
+     struct rfcomm *r = &bt->rfcomm;
+     bool open = r->dlc == DLC_OPEN;
++    bool obex = is_obex_dlci(r, r->dlci);
+     memset(r, 0, sizeof *r);
+-    if (open)
+-        hfp_closed();
++    if (open) {
++#ifdef HAVE_BLUETOOTH_OBEX
++        if (obex)
++            obex_closed();
++        else
++#endif
++            hfp_closed();
++    }
++    (void)obex;
+ }
+ 
+ /* The remote's N1 from PN values, kept within 1..OUR_MTU (an N1 of 0
+@@ -311,7 +337,7 @@ static void frame_rx(const uint8_t *p, size_t n)
+                 control_send(0, UA);
+             }
+         } else if (r->state == RS_OPEN && r->dlc == DLC_NONE &&
+-                   dlci >> 1 == HFP_AG_CHANNEL) {
++                   (dlci >> 1 == HFP_AG_CHANNEL || is_obex_dlci(r, dlci))) {
+             if (r->dlci != dlci) {      /* no parameter negotiation */
+                 r->dlci = dlci;
+                 r->cfc = false;
+@@ -343,8 +369,15 @@ static void frame_rx(const uint8_t *p, size_t n)
+         if (!dlci) {
+             l2cap_close(r->l2);
+         } else if (dlci == r->dlci && r->dlc == DLC_OPEN) {
++            bool obex = is_obex_dlci(r, dlci);
+             r->dlc = DLC_NONE;
+-            hfp_closed();
++#ifdef HAVE_BLUETOOTH_OBEX
++            if (obex)
++                obex_closed();
++            else
++#endif
++                hfp_closed();
++            (void)obex;
+             if (r->initiator)
+                 l2cap_close(r->l2);
+         }
+@@ -356,8 +389,14 @@ static void frame_rx(const uint8_t *p, size_t n)
+             r->tx_credits = MIN(r->tx_credits + credits, 255);
+             if (len && r->cfc && r->rx_credits)
+                 r->rx_credits--;
+-            if (len)
+-                hfp_rx(p, len);
++            if (len) {
++#ifdef HAVE_BLUETOOTH_OBEX
++                if (is_obex_dlci(r, dlci))
++                    obex_rx(p, len);
++                else
++#endif
++                    hfp_rx(p, len);
++            }
+             if (r->cfc && r->rx_credits <= RX_CREDITS / 2)
+                 uih_send(dlci, 0);      /* more credits */
+         }
+diff --git a/firmware/bluetooth/sdp.c b/firmware/bluetooth/sdp.c
+index 4a79802..b78249b 100644
+--- a/firmware/bluetooth/sdp.c
++++ b/firmware/bluetooth/sdp.c
+@@ -64,15 +64,24 @@
+ #define ATTR_BROWSE_GROUP_LIST  0x0005  /* BrowseGroupList */
+ #define ATTR_PROFILE_LIST       0x0009  /* BluetoothProfileDescriptorList */
+ #define ATTR_NETWORK            0x0301  /* Network (HFP: call rejection) */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define ATTR_SUPPORTED_FORMATS  0x0303  /* SupportedFormatsList (OPP) */
++#endif
+ #define ATTR_FEATURES           0x0311  /* SupportedFeatures */
+ #define ATTR_ID_LEN             3       /* U16(attribute ID) */
+ 
+ /* 16-bit UUIDs (Assigned Numbers) */
+ #define UUID_RFCOMM             0x0003
++#ifdef HAVE_BLUETOOTH_OBEX
++#define UUID_OBEX               0x0008
++#endif
+ #define UUID_AVCTP              0x0017
+ #define UUID_AVDTP              0x0019
+ #define UUID_L2CAP              0x0100
+ #define UUID_PUBLIC_BROWSE      0x1002  /* PublicBrowseRoot */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define UUID_OBEX_OBJECT_PUSH   0x1105  /* OBEXObjectPush */
++#endif
+ #define UUID_AUDIO_SOURCE       0x110a
+ #define UUID_AV_REMOTE_TARGET   0x110c  /* A/V_RemoteControlTarget */
+ #define UUID_A2DP               0x110d  /* AdvancedAudioDistribution */
+@@ -89,6 +98,9 @@
+ #define VER_AVCTP_CT            0x0103  /* with AVRCP 1.4 */
+ #define VER_AVRCP_CT            0x0104  /* absolute volume */
+ #define VER_HFP                 0x0107  /* HF indicators */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define VER_OPP                 0x0102  /* OBEX Object Push 1.2 */
++#endif
+ 
+ /* SupportedFeatures: A2DP source player; AVRCP category 1, the controller
+  * also category 2 (absolute volume); the audio gateway none */
+@@ -101,6 +113,9 @@
+ #define HANDLE_AVRCP_TG         0x00010002
+ #define HANDLE_AVRCP_CT         0x00010003
+ #define HANDLE_HFP_AG           0x00010004
++#ifdef HAVE_BLUETOOTH_OBEX
++#define HANDLE_OPP              0x00010005
++#endif
+ #define HANDLE_LEN              4
+ #define REC_HANDLE  (ATTR_ID_LEN + 1)   /* offset of a record's handle */
+ 
+@@ -143,6 +158,20 @@ static const uint8_t rec_hfp_ag[] = {
+     U16(ATTR_NETWORK), U8(0),
+     U16(ATTR_FEATURES), U16(FEAT_HFP_AG),
+ };
++#ifdef HAVE_BLUETOOTH_OBEX
++static const uint8_t rec_opp[] = {
++    U16(ATTR_RECORD_HANDLE), U32(HANDLE_OPP),
++    U16(ATTR_CLASS_ID_LIST), SEQ(3), UUID16(UUID_OBEX_OBJECT_PUSH),
++    U16(ATTR_PROTOCOL_LIST), SEQ(17),
++        SEQ(3), UUID16(UUID_L2CAP),
++        SEQ(5), UUID16(UUID_RFCOMM), U8(OBEX_OPP_CHANNEL),
++        SEQ(3), UUID16(UUID_OBEX),
++    U16(ATTR_BROWSE_GROUP_LIST), SEQ(3), UUID16(UUID_PUBLIC_BROWSE),
++    U16(ATTR_PROFILE_LIST), SEQ(8), SEQ(6), UUID16(UUID_OBEX_OBJECT_PUSH),
++        U16(VER_OPP),
++    U16(ATTR_SUPPORTED_FORMATS), SEQ(2), U8(0xff),
++};
++#endif
+ 
+ #define RECORD_UUIDS 6
+ 
+@@ -162,12 +191,21 @@ static const struct {
+     { rec_hfp_ag, sizeof rec_hfp_ag,
+       { UUID_HANDSFREE_AG, UUID_GENERIC_AUDIO, UUID_L2CAP, UUID_RFCOMM,
+         UUID_PUBLIC_BROWSE, UUID_HANDSFREE } },
++#ifdef HAVE_BLUETOOTH_OBEX
++    { rec_opp, sizeof rec_opp,
++      { UUID_OBEX_OBJECT_PUSH, UUID_L2CAP, UUID_RFCOMM, UUID_OBEX,
++        UUID_PUBLIC_BROWSE } },
++#endif
+ };
+ #define NRECORDS ((int)(sizeof records / sizeof records[0]))
+ 
+ #define MAX_UUIDS   12      /* in a service search pattern */
+ #define MAX_RANGES  8       /* in an attribute ID list */
++#ifdef HAVE_BLUETOOTH_OBEX
++#define LIST_SIZE   416     /* every record with every attribute fits */
++#else
+ #define LIST_SIZE   320     /* every record with every attribute fits */
++#endif
+ 
+ /* Our continuation state: 2 bytes, the offset reached in the list */
+ #define CONT_LEN    2

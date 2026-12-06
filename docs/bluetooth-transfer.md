@@ -1,28 +1,34 @@
-# Bluetooth file transfer design for SL6801 Rockbox
+# Bluetooth file transfer on SL6801 Rockbox
 
-The SL6801 Rockbox Bluetooth stack (`firmware/bluetooth/`) already implements HCI, L2CAP (672-byte MTU), SDP server, and RFCOMM with credit-based flow control.
+The `rockbox-yp3-bt-obex` firmware variants add an OBEX Object Push Profile (`OPP`, `UUID 0x1105`) server on top of the SL6801 Rockbox Bluetooth stack (`firmware/bluetooth/`).
 
-## Target profile: OBEX Object Push (OPP)
+## Implementation
 
-OBEX Object Push (`UUID 0x1105`) runs directly over RFCOMM. Phones (Android) and Linux (`obexctl`, `bluetooth-sendto`) support OPP natively without a custom client app.
+Patch: `patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch` (enabled by `-DHAVE_BLUETOOTH_OBEX`).
 
-## Required changes in a firmware variant
+- **SDP (`firmware/bluetooth/sdp.c`):** Publishes an OBEX Object Push service record (`HANDLE_OPP = 0x00010005`, `UUID 0x1105`, OPP 1.2) on RFCOMM server channel 2 with OBEX (`0x0008`) and supported formats `0xFF` (all formats). Expands `LIST_SIZE` to 416 bytes so full `PublicBrowseRoot` queries fit cleanly.
+- **RFCOMM (`firmware/bluetooth/rfcomm.c`):** Accepts inbound DLCs on channel 2 (`OBEX_OPP_CHANNEL`) alongside HFP on channel 1, keeping credit-based flow control active so SD card writes back-pressure the sender.
+- **OBEX server (`firmware/bluetooth/obex.c`):** Implements `CONNECT (0x80)`, single and multi-packet `PUT (0x02 / 0x82)`, `ABORT (0xFF)`, and `DISCONNECT (0x81)` with a 1024-byte packet buffer inside `struct bt_state`.
+  - Decodes UTF-16BE `NAME` headers to UTF-8, strips path separators, replaces FAT32-illegal characters, and disambiguates duplicate names (`_1`..`_999`).
+  - Streams incoming data to `/Music/Bluetooth/.obex_rx.part` and renames atomically into place on `PUT_FINAL`, deleting the `.part` file on `ABORT`, I/O error, or disconnect.
+  - Rejects transfers with `SERVICE_UNAVAILABLE (0xD3)` while USB Mass Storage is active (`bt->usb`).
+- **HCI and AVDTP (`firmware/bluetooth/hci.c`, `firmware/bluetooth/avdtp.c`):** Enables Inquiry + Page scan (`0x03`) when idle, sets the Object Transfer CoD bit (`0x30041c`), and skips outbound AVDTP probing for inbound phone or computer connections (`major 0x01 / 0x02`) or active OBEX sessions.
+- **Debug view (`firmware/bluetooth/debug.c`):** Displays live receive byte counts and the last received filename.
 
-1. **SDP record (`firmware/bluetooth/sdp.c`):**
-   Add one static service record for OBEX Object Push (`0x1105`) on RFCOMM server channel 2, with OBEX protocol (`0x0008`) and supported formats `0xFF` (any format).
-2. **RFCOMM channel dispatch (`firmware/bluetooth/rfcomm.c`):**
-   Extend the server multiplexer to accept DLCI for channel 2 alongside `HFP_AG_CHANNEL` (channel 1), routing channel 2 frames to the OBEX handler.
-3. **OBEX server (`firmware/bluetooth/obex.c`):**
-   Implement a small state machine for `CONNECT (0x80)`, `PUT (0x02 / 0x82)`, `DISCONNECT (0x81)`, and `ABORT (0xFF)`.
-   - Parse `NAME (0x01)` (UTF-16BE to UTF-8, basename sanitized to reject path separators), `LENGTH (0xC3)`, `BODY (0x48)`, and `END_OF_BODY (0x49)`.
-   - Stream incoming chunks directly to `/Music/Bluetooth/<filename>` on the SD card using Rockbox's file API (`open`, `write`, `close`), using a small 2–4 KiB sector-aligned write buffer to stay inside the SL6801 SRAM budget.
-   - Reply with `CONTINUE (0x90)` on intermediate `PUT` packets and `SUCCESS (0xA0)` on `PUT_FINAL`.
-4. **Playback/disk coordination:**
-   Pause active audio playback or reject `PUT` with `SERVICE_UNAVAILABLE (0xD3)` if the SD card is mounted over USB, so FAT writes never race with host USB Mass Storage.
+## Verification
 
-## Iteration workflow
+- `nix build .#checks.x86_64-linux.bt-obex-tests` compiles `tests/bt-obex/test_obex.c` directly against the patched `obex.c`, `rfcomm.c`, and `sdp.c` with `-Wall -Wextra -Werror -fsanitize=address,undefined` and verifies multi-packet transfers, filename sanitization, deduplication, `ABORT`, USB-active rejection, oversized-packet recovery, SDP `0x1105` discovery, and RFCOMM channel 2 dispatch.
+- `nix build .#rockbox-yp3-bt-obex` and `nix build .#rockbox-yp3-bt-obex-sim` verify both ARMv7-M firmware and SDL simulator builds.
 
-Add patches under `patches/bt-obex/` and define a `rockbox-yp3-bt-obex` package with `mkRockboxYp3Variant`:
+## Sending files from Linux or Android
 
-- Validate SDP/RFCOMM/OBEX packet parsing in the native SDL simulator (`nix run .#rockbox-yp3-sim`).
-- Build the firmware image (`nix build .#rockbox-yp3-bt-obex`) and test transfers from Linux (`obexctl`) or Android.
+1. Turn on Bluetooth on the player. It advertises as `Rockbox YP3` with OBEX Object Push.
+2. Pair from Android or Linux (`bluetoothctl`), then send an audio file with Android Share → Bluetooth or Linux `obexctl`:
+
+   ```console
+   obexctl
+   connect <PLAYER_BT_ADDR> opp
+   send "/path/to/track.mp3"
+   ```
+
+3. Received files appear under `/Music/Bluetooth/` on the SD card.

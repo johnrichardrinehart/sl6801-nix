@@ -90,6 +90,28 @@
               simulator = true;
             };
 
+            rockbox-yp3-bt-obex = mkVariant {
+              variantName = "bt-obex";
+              enableRecoveryWatchdog = true;
+              extraDefines = [ "-DHAVE_BLUETOOTH_OBEX" ];
+              patches = [ ./patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch ];
+            };
+
+            rockbox-yp3-bt-obex-dev = mkVariant {
+              variantName = "bt-obex-dev";
+              enableRecoveryWatchdog = true;
+              enableDevLog = true;
+              extraDefines = [ "-DHAVE_BLUETOOTH_OBEX" ];
+              patches = [ ./patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch ];
+            };
+
+            rockbox-yp3-bt-obex-sim = mkVariant {
+              variantName = "bt-obex-sim";
+              simulator = true;
+              extraDefines = [ "-DHAVE_BLUETOOTH_OBEX" ];
+              patches = [ ./patches/bt-obex/0001-bluetooth-add-obex-object-push-server.patch ];
+            };
+
             default = rockbox-yp3-firmware;
           };
         };

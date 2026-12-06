@@ -7,7 +7,7 @@ Reproducible Nix flake for building Smartlink SL6801 (`yp3`) Rockbox firmware va
 - **SoC:** Smartlink SL6801 (dual ARM Cortex-M4, 512 KiB SRAM, 2 MiB XIP SPI NOR flash)
 - **Display:** 128x160 RGB565 (`GC9106`)
 - **Stock firmware family:** `yp3_2.0.43` (board `T90026`)
-- **Features in the `yp3` Rockbox port:** Bluetooth (A2DP, SBC, HID), FM radio with RDS, microphone and FM recording, USB Mass Storage (`1209:0001`), and XIP audio codecs
+- **Features in the `yp3` Rockbox port:** Bluetooth (A2DP, SBC, HID), FM radio with RDS, microphone and FM recording, USB Mass Storage (`1209:0001`), video playback (`videoplayer.rock`), and XIP audio codecs
 
 ## Outputs
 
@@ -15,6 +15,9 @@ Reproducible Nix flake for building Smartlink SL6801 (`yp3`) Rockbox firmware va
 nix build .#rockbox-yp3-firmware      # release firmware, XIP codecs, card tree, and rockslop package
 nix build .#rockbox-yp3-firmware-dev  # development firmware with dev log and recovery hooks
 nix run   .#rockbox-yp3-sim           # native Linux SDL simulator (128x160)
+nix build .#rockbox-yp3-bt-obex       # release firmware with Bluetooth OBEX Object Push file transfer
+nix build .#rockbox-yp3-bt-obex-dev   # development firmware with Bluetooth OBEX and dev log
+nix run   .#rockbox-yp3-bt-obex-sim   # native Linux SDL simulator with Bluetooth OBEX enabled
 nix build .#smtlink-dump              # USB flash dumper and flasher (301a:2800 / 301a:2801)
 nix build .#fwhelper                  # flash image scanner and dump2fw converter
 ```
@@ -23,7 +26,7 @@ nix build .#fwhelper                  # flash image scanner and dump2fw converte
 
 ```console
 nix fmt                               # format and lint all tracked files
-nix flake check                       # run sandboxed checks and package builds
+nix flake check                       # run sandboxed checks, OBEX tests, and firmware builds
 nix develop                           # enter the development shell
 ```
 
@@ -59,4 +62,4 @@ Always dump the original 2 MiB internal SPI NOR flash twice and compare checksum
 
 ## Bluetooth file transfer
 
-See [docs/bluetooth-transfer.md](docs/bluetooth-transfer.md) for the OBEX Object Push (`0x1105`) design over the existing RFCOMM and SDP stack.
+See [docs/bluetooth-transfer.md](docs/bluetooth-transfer.md) for the OBEX Object Push (`0x1105`) implementation and usage.
