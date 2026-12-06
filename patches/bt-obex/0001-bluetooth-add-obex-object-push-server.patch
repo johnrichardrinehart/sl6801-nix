@@ -1,5 +1,5 @@
 diff --git a/firmware/SOURCES b/firmware/SOURCES
-index 785b2ac..2d033a4 100644
+index 785b2ace..2d033a4f 100644
 --- a/firmware/SOURCES
 +++ b/firmware/SOURCES
 @@ -581,6 +581,9 @@ bluetooth/avdtp.c
@@ -13,7 +13,7 @@ index 785b2ac..2d033a4 100644
  bluetooth/hid.c
  #endif
 diff --git a/firmware/bluetooth/avdtp.c b/firmware/bluetooth/avdtp.c
-index f48a04b..bddc41f 100644
+index f48a04bb..bddc41f8 100644
 --- a/firmware/bluetooth/avdtp.c
 +++ b/firmware/bluetooth/avdtp.c
 @@ -650,10 +650,19 @@ void avdtp_link_secured(void)
@@ -48,7 +48,7 @@ index f48a04b..bddc41f 100644
                 a->retries < SIG_RETRIES) {
          /* a query changes nothing: ask again (at the range edge a DISCOVER
 diff --git a/firmware/bluetooth/bt.c b/firmware/bluetooth/bt.c
-index 96d5ef0..31fab23 100644
+index 96d5ef06..31fab23e 100644
 --- a/firmware/bluetooth/bt.c
 +++ b/firmware/bluetooth/bt.c
 @@ -421,6 +421,7 @@ static bool handle_usb(const struct queue_event *ev)
@@ -60,7 +60,7 @@ index 96d5ef0..31fab23 100644
      } else if (ev->id == SYS_USB_DISCONNECTED) {
          bt->usb = false;
 diff --git a/firmware/bluetooth/bt.h b/firmware/bluetooth/bt.h
-index 56f224b..9874b37 100644
+index 56f224b0..d1f279dd 100644
 --- a/firmware/bluetooth/bt.h
 +++ b/firmware/bluetooth/bt.h
 @@ -49,8 +49,13 @@
@@ -77,7 +77,27 @@ index 56f224b..9874b37 100644
  
  /* Header sizes; BT_HDR is all of them, in front of an L2CAP payload */
  #define H4_HDR          1       /* packet indicator (BT_H4_*) */
-@@ -236,6 +241,64 @@ struct hfp {
+@@ -218,11 +223,18 @@ struct rfcomm {
+     struct l2cap_chan *l2;
+     uint8_t state;              /* RS_* */
+     bool initiator;             /* we started the session */
+-    uint8_t dlc;                /* DLC_* */
++    uint8_t dlc;                /* DLC_* (HFP) */
+     uint8_t dlci;
+     bool cfc;                   /* credit based flow control */
+     uint8_t tx_credits, rx_credits;
+     uint16_t mtu;               /* largest information field the remote takes */
++#ifdef HAVE_BLUETOOTH_OBEX
++    uint8_t obex_dlc;           /* DLC_* (OBEX OPP) */
++    uint8_t obex_dlci;
++    bool obex_cfc;
++    uint8_t obex_tx_credits, obex_rx_credits;
++    uint16_t obex_mtu;
++#endif
+ };
+ 
+ /* Hands-free audio gateway (hfp.c) */
+@@ -236,6 +248,64 @@ struct hfp {
      char line[HFP_LINE_MAX];
  };
  
@@ -142,7 +162,7 @@ index 56f224b..9874b37 100644
  /* HID host (hid.c): the input device's channels and the keys it holds
   * (K_* bits) */
  struct hid {
-@@ -315,6 +378,9 @@ struct bt_state {
+@@ -315,6 +385,9 @@ struct bt_state {
      struct avrcp avrcp;
      struct rfcomm rfcomm;
      struct hfp hfp;
@@ -152,7 +172,17 @@ index 56f224b..9874b37 100644
  #ifdef HAVE_BLUETOOTH_HID
      struct hid hid;
  #endif
-@@ -414,6 +480,19 @@ void hfp_open(void);
+@@ -403,6 +476,9 @@ void avrcp_volume(void);
+ bool rfcomm_connect(uint8_t channel);
+ uint8_t *rfcomm_data(void);
+ void rfcomm_send(size_t len);
++#ifdef HAVE_BLUETOOTH_OBEX
++void rfcomm_send_obex(size_t len);
++#endif
+ 
+ /* hfp.c */
+ #define HFP_AG_CHANNEL  1       /* our RFCOMM server channel (SDP record) */
+@@ -414,6 +490,19 @@ void hfp_open(void);
  void hfp_rx(const uint8_t *p, size_t len);
  void hfp_closed(void);
  
@@ -173,7 +203,7 @@ index 56f224b..9874b37 100644
  #ifdef HAVE_BLUETOOTH_HID
  bool hid_device(void);              /* the link is to an input device */
 diff --git a/firmware/bluetooth/debug.c b/firmware/bluetooth/debug.c
-index 2124e42..67c60fd 100644
+index 2124e427..67c60fd6 100644
 --- a/firmware/bluetooth/debug.c
 +++ b/firmware/bluetooth/debug.c
 @@ -95,6 +95,15 @@ static void profile_info(const struct bt_state *s, bt_dbg_line_fn line)
@@ -193,7 +223,7 @@ index 2124e42..67c60fd 100644
      if (s->hid.ctrl || s->hid.intr)
          line("HID: %s, keys %04x", s->hid.up ? "up" : "opening",
 diff --git a/firmware/bluetooth/hci.c b/firmware/bluetooth/hci.c
-index f1ac816..26c6aa7 100644
+index f1ac816f..26c6aa75 100644
 --- a/firmware/bluetooth/hci.c
 +++ b/firmware/bluetooth/hci.c
 @@ -35,6 +35,11 @@
@@ -268,9 +298,22 @@ index f1ac816..26c6aa7 100644
  /* A link whose remote stopped answering is lost as by a supervision
   * timeout, which may come later (the headset's, as central: 20 s) */
  void hci_drop_silent(void)
+diff --git a/firmware/bluetooth/hfp.c b/firmware/bluetooth/hfp.c
+index 5e106958..b2cec35d 100644
+--- a/firmware/bluetooth/hfp.c
++++ b/firmware/bluetooth/hfp.c
+@@ -189,7 +189,7 @@ void hfp_timer(void)
+     } else if (bt->sdp_query) {
+         logf("bt: hfp sdp query timed out");
+         l2cap_close(bt->sdp_query);
+-    } else if (r->l2 && r->initiator && r->dlc != DLC_OPEN) {
++    } else if (r->l2 && r->initiator && r->dlc != DLC_OPEN && !obex_active()) {
+         logf("bt: rfcomm set-up timed out (session %u, dlc %u)",
+              r->state, r->dlc);
+         l2cap_close(r->l2);
 diff --git a/firmware/bluetooth/obex.c b/firmware/bluetooth/obex.c
 new file mode 100644
-index 0000000..3c90b62
+index 00000000..4adcb7eb
 --- /dev/null
 +++ b/firmware/bluetooth/obex.c
 @@ -0,0 +1,863 @@
@@ -534,7 +577,7 @@ index 0000000..3c90b62
 +    uint8_t *o = rfcomm_data();
 +    o[0] = code;
 +    put_be16(o + 1, OBEX_HDR_LEN);
-+    rfcomm_send(OBEX_HDR_LEN);
++    rfcomm_send_obex(OBEX_HDR_LEN);
 +}
 +
 +static void send_connect_rsp(uint8_t code)
@@ -545,7 +588,7 @@ index 0000000..3c90b62
 +    o[3] = OBEX_VERSION;
 +    o[4] = 0x00;
 +    put_be16(o + 5, OBEX_MAX_PACKET);
-+    rfcomm_send(OBEX_CONNECT_LEN);
++    rfcomm_send_obex(OBEX_CONNECT_LEN);
 +}
 +
 +static void abort_transfer(struct bt_obex *o)
@@ -1138,18 +1181,24 @@ index 0000000..3c90b62
 +    }
 +}
 diff --git a/firmware/bluetooth/rfcomm.c b/firmware/bluetooth/rfcomm.c
-index c5782c3..6185677 100644
+index c5782c3e..4e6d13d9 100644
 --- a/firmware/bluetooth/rfcomm.c
 +++ b/firmware/bluetooth/rfcomm.c
-@@ -100,6 +100,41 @@ uint8_t *rfcomm_data(void)
+@@ -100,21 +100,43 @@ uint8_t *rfcomm_data(void)
      return bt->tx + BT_HDR + HDR_MAX;
  }
  
-+/* True when the active inbound DLC is our OBEX Object Push server channel */
+-/* A UIH frame with the len bytes at rfcomm_data(); on the data channel
+- * with flow control, credits ride along once the remote's run low */
+-static void uih_send(uint8_t dlci, size_t len)
++/* True when dlci addresses our local OBEX Object Push server channel.
++ * In TS 07.10, server channels on the multiplexer responder carry direction
++ * bit 0 and server channels on the multiplexer initiator carry direction bit 1. */
 +static bool is_obex_dlci(const struct rfcomm *r, uint8_t dlci)
 +{
 +#ifdef HAVE_BLUETOOTH_OBEX
-+    return !r->initiator && (dlci >> 1) == OBEX_OPP_CHANNEL;
++    return (dlci >> 1) == OBEX_OPP_CHANNEL &&
++           (dlci & 1) == (r->initiator ? 1 : 0);
 +#else
 +    (void)r;
 +    (void)dlci;
@@ -1157,201 +1206,352 @@ index c5782c3..6185677 100644
 +#endif
 +}
 +
-+static uint16_t rx_mtu_limit(const struct rfcomm *r, uint8_t dlci)
++static bool is_hfp_server_dlci(const struct rfcomm *r, uint8_t dlci)
 +{
-+#ifdef HAVE_BLUETOOTH_OBEX
-+    if (is_obex_dlci(r, dlci))
-+        return OBEX_RFCOMM_MTU;
-+#else
-+    (void)r;
-+    (void)dlci;
-+#endif
-+    return OUR_MTU;
++    return (dlci >> 1) == HFP_AG_CHANNEL &&
++           (dlci & 1) == (r->initiator ? 1 : 0);
 +}
 +
-+static uint8_t rx_credit_target(const struct rfcomm *r)
-+{
-+#ifdef HAVE_BLUETOOTH_OBEX
-+    if (is_obex_dlci(r, r->dlci))
-+        return OBEX_RX_CREDITS;
-+#else
-+    (void)r;
-+#endif
-+    return RX_CREDITS;
-+}
-+
- /* A UIH frame with the len bytes at rfcomm_data(); on the data channel
-  * with flow control, credits ride along once the remote's run low */
- static void uih_send(uint8_t dlci, size_t len)
-@@ -108,6 +143,7 @@ static void uih_send(uint8_t dlci, size_t len)
++/* A UIH frame with the len bytes at rfcomm_data(); on a data channel
++ * with credit-based flow control, credits ride along once low. */
++static void uih_send_dlc(uint8_t dlci, bool cfc, uint8_t *tx_credits,
++                         uint8_t *rx_credits, uint8_t rx_target, size_t len)
+ {
+     struct rfcomm *r = &bt->rfcomm;
      uint8_t hdr[HDR_MAX];
      size_t h = 0;
-     bool data = dlci && r->cfc;
-+    uint8_t target = rx_credit_target(r);
+-    bool data = dlci && r->cfc;
++    bool data = dlci && cfc;
  
      if (data && len) {
-         if (!r->tx_credits) {
-@@ -124,10 +160,10 @@ static void uih_send(uint8_t dlci, size_t len)
+-        if (!r->tx_credits) {
++        if (!*tx_credits) {
+             logf("bt: rfcomm: no credits, %u bytes dropped", (unsigned)len);
+             return;
+         }
+-        r->tx_credits--;
++        (*tx_credits)--;
+     }
+     hdr[h++] = address(dlci, true);
+     hdr[h++] = UIH;
+@@ -124,10 +146,10 @@ static void uih_send(uint8_t dlci, size_t len)
      } else {
          hdr[h++] = len << 1 | EA;
      }
 -    if (data && r->rx_credits < RX_CREDITS) {
-+    if (data && r->rx_credits < target) {
++    if (data && *rx_credits < rx_target) {
          hdr[1] |= PF;
 -        hdr[h++] = RX_CREDITS - r->rx_credits;
 -        r->rx_credits = RX_CREDITS;
-+        hdr[h++] = target - r->rx_credits;
-+        r->rx_credits = target;
++        hdr[h++] = rx_target - *rx_credits;
++        *rx_credits = rx_target;
      }
      uint8_t *o = bt->tx + BT_HDR;
      memmove(o + h, rfcomm_data(), len);
-@@ -136,16 +172,17 @@ static void uih_send(uint8_t dlci, size_t len)
+@@ -136,78 +158,121 @@ static void uih_send(uint8_t dlci, size_t len)
      l2cap_send(r->l2, h + len + FCS_LEN);
  }
  
 -/* As frames of at most the remote's N1 (<= OUR_MTU, so one length byte:
 - * a frame's header and FCS stay clear of the bytes still to go) */
-+/* Split into frames fitting both the negotiated N1 and bt->tx[]. */
- void rfcomm_send(size_t len)
+-void rfcomm_send(size_t len)
++static void rfcomm_send_dlc(uint8_t dlci, uint16_t mtu, bool cfc,
++                            uint8_t *tx_credits, uint8_t *rx_credits,
++                            uint8_t rx_target, size_t len)
  {
-     struct rfcomm *r = &bt->rfcomm;
+-    struct rfcomm *r = &bt->rfcomm;
      uint8_t *d = rfcomm_data();
-     if (r->dlc != DLC_OPEN)
-         return;
-+    size_t tx_max = MIN((size_t)r->mtu,
+-    if (r->dlc != DLC_OPEN)
+-        return;
++    size_t tx_max = MIN((size_t)mtu,
 +                        (size_t)(BT_TX_SIZE - BT_HDR - HDR_MAX - FCS_LEN));
      while (len) {
 -        size_t n = MIN(len, r->mtu);
+-        uih_send(r->dlci, n);
 +        size_t n = MIN(len, tx_max);
-         uih_send(r->dlci, n);
++        uih_send_dlc(dlci, cfc, tx_credits, rx_credits, rx_target, n);
          len -= n;
          memmove(d, d + n, len);
-@@ -183,13 +220,21 @@ static void msc_send(void)
+     }
  }
  
- /* The data channel is up, by either side: tell the remote our modem
-- * status, then hfp.c */
-+ * status, top up OBEX credits past the 3-bit PN limit, then notify upper layer */
++/* Split into frames fitting both the negotiated N1 and bt->tx[]. */
++void rfcomm_send(size_t len)
++{
++    struct rfcomm *r = &bt->rfcomm;
++    if (r->dlc != DLC_OPEN)
++        return;
++    rfcomm_send_dlc(r->dlci, r->mtu, r->cfc, &r->tx_credits, &r->rx_credits,
++                    RX_CREDITS, len);
++}
++
++#ifdef HAVE_BLUETOOTH_OBEX
++void rfcomm_send_obex(size_t len)
++{
++    struct rfcomm *r = &bt->rfcomm;
++    if (r->obex_dlc != DLC_OPEN)
++        return;
++    rfcomm_send_dlc(r->obex_dlci, r->obex_mtu, r->obex_cfc,
++                    &r->obex_tx_credits, &r->obex_rx_credits,
++                    OBEX_RX_CREDITS, len);
++}
++#endif
++
+ /* A multiplexer message with n values at rfcomm_data() + MCC_HDR */
+ static void mcc_send(uint8_t type, bool command, size_t n)
+ {
+     uint8_t *o = rfcomm_data();
+     o[0] = type | (command ? CR : 0) | EA;
+     o[1] = n << 1 | EA;
+-    uih_send(0, MCC_HDR + n);
++    uih_send_dlc(0, false, NULL, NULL, 0, MCC_HDR + n);
+ }
+ 
+-static void pn_send(bool command, uint8_t cl, uint8_t k)
++static void pn_send(uint8_t dlci, uint16_t mtu, bool command, uint8_t cl, uint8_t k)
+ {
+-    struct rfcomm *r = &bt->rfcomm;
+     uint8_t *v = rfcomm_data() + MCC_HDR;
+     memset(v, 0, PN_LEN);
+-    v[0] = r->dlci;
++    v[0] = dlci;
+     v[1] = cl;
+     v[2] = PN_PRIORITY;
+-    put_le16(v + 4, command ? OUR_MTU : r->mtu);
++    put_le16(v + 4, command ? OUR_MTU : mtu);
+     v[7] = k;
+     mcc_send(MCC_PN, command, PN_LEN);
+ }
+ 
+-static void msc_send(void)
++static void msc_send(uint8_t dlci)
+ {
+     uint8_t *v = rfcomm_data() + MCC_HDR;
+-    v[0] = EA | CR | bt->rfcomm.dlci << DLCI_SHIFT;
++    v[0] = EA | CR | dlci << DLCI_SHIFT;
+     v[1] = MSC_SIGNALS;
+     mcc_send(MCC_MSC, true, MSC_LEN);
+ }
+ 
+-/* The data channel is up, by either side: tell the remote our modem
++/* The HFP data channel is up, by either side: tell the remote our modem
+  * status, then hfp.c */
  static void dlc_opened(void)
  {
      struct rfcomm *r = &bt->rfcomm;
      r->dlc = DLC_OPEN;
-     msc_send();
-+    if (r->cfc && r->rx_credits < rx_credit_target(r))
-+        uih_send(r->dlci, 0);
+-    msc_send();
++    msc_send(r->dlci);
      logf("bt: rfcomm dlci %u open%s", r->dlci, r->cfc ? ", credits" : "");
-+#ifdef HAVE_BLUETOOTH_OBEX
-+    if (is_obex_dlci(r, r->dlci)) {
-+        obex_open();
-+        return;
-+    }
-+#endif
      hfp_open();
  }
  
-@@ -198,16 +243,24 @@ static void session_reset(void)
+-/* Session over: the data channel goes with it */
++#ifdef HAVE_BLUETOOTH_OBEX
++/* The OBEX data channel is up: send MSC, top up credits if needed, notify obex.c */
++static void obex_dlc_opened(void)
++{
++    struct rfcomm *r = &bt->rfcomm;
++    r->obex_dlc = DLC_OPEN;
++    msc_send(r->obex_dlci);
++    if (r->obex_cfc && r->obex_rx_credits < OBEX_RX_CREDITS)
++        uih_send_dlc(r->obex_dlci, true, &r->obex_tx_credits,
++                     &r->obex_rx_credits, OBEX_RX_CREDITS, 0);
++    logf("bt: rfcomm obex dlci %u open%s", r->obex_dlci,
++         r->obex_cfc ? ", credits" : "");
++    obex_open();
++}
++#endif
++
++/* Session over: all active data channels go with it */
+ static void session_reset(void)
  {
      struct rfcomm *r = &bt->rfcomm;
-     bool open = r->dlc == DLC_OPEN;
-+    bool obex = is_obex_dlci(r, r->dlci);
+-    bool open = r->dlc == DLC_OPEN;
++    bool hfp_was_open = r->dlc == DLC_OPEN;
++#ifdef HAVE_BLUETOOTH_OBEX
++    bool obex_was_open = r->obex_dlc == DLC_OPEN;
++#endif
      memset(r, 0, sizeof *r);
 -    if (open)
--        hfp_closed();
-+    if (open) {
 +#ifdef HAVE_BLUETOOTH_OBEX
-+        if (obex)
-+            obex_closed();
-+        else
++    if (obex_was_open)
++        obex_closed();
 +#endif
-+            hfp_closed();
-+    }
-+    (void)obex;
++    if (hfp_was_open)
+         hfp_closed();
  }
  
 -/* The remote's N1 from PN values, kept within 1..OUR_MTU (an N1 of 0
 +/* The remote's N1 from PN values, capped to our channel limit (an N1 of 0
   * would never end rfcomm_send()) */
 -static uint16_t pn_mtu(const uint8_t *v)
-+static uint16_t pn_mtu(const struct rfcomm *r, uint8_t dlci, const uint8_t *v)
++static uint16_t pn_mtu(const uint8_t *v, uint16_t limit)
  {
 -    return MAX(1, MIN(get_le16(v + 4), OUR_MTU));
-+    return MAX(1, MIN(get_le16(v + 4), rx_mtu_limit(r, dlci)));
++    return MAX(1, MIN(get_le16(v + 4), limit));
  }
  
  /* Parameters for the DLCI: from the remote's command (we answer with
-@@ -223,13 +276,13 @@ static void pn_rx(const uint8_t *v, size_t n, bool command)
+@@ -219,17 +284,31 @@ static void pn_rx(const uint8_t *v, size_t n, bool command)
+         return;
+     uint8_t dlci = v[0] & PN_DLCI_MASK, cl = v[1] & PN_CL_MASK;
+     if (command) {
++#ifdef HAVE_BLUETOOTH_OBEX
++        if (is_obex_dlci(r, dlci)) {
++            if (r->obex_dlc != DLC_NONE)
++                return;
++            r->obex_dlci = dlci;
++            r->obex_cfc = cl == PN_CFC_REQ;
++            r->obex_mtu = pn_mtu(v, OBEX_RFCOMM_MTU);
++            r->obex_tx_credits = v[7] & PN_K_MASK;
++            r->obex_rx_credits = r->obex_cfc ? OBEX_RX_CREDITS : 0;
++            pn_send(r->obex_dlci, r->obex_mtu, false,
++                    r->obex_cfc ? PN_CFC_ACK : 0, r->obex_rx_credits);
++            return;
++        }
++#endif
+         if (r->dlc != DLC_NONE)
              return;
          r->dlci = dlci;
          r->cfc = cl == PN_CFC_REQ;
 -        r->mtu = pn_mtu(v);
-+        r->mtu = pn_mtu(r, dlci, v);
++        r->mtu = pn_mtu(v, OUR_MTU);
          r->tx_credits = v[7] & PN_K_MASK;
          r->rx_credits = r->cfc ? RX_CREDITS : 0;
-         pn_send(false, r->cfc ? PN_CFC_ACK : 0, r->rx_credits);
+-        pn_send(false, r->cfc ? PN_CFC_ACK : 0, r->rx_credits);
++        pn_send(r->dlci, r->mtu, false, r->cfc ? PN_CFC_ACK : 0, r->rx_credits);
      } else if (r->dlc == DLC_W4_PN && dlci == r->dlci) {
          r->cfc = cl == PN_CFC_ACK;
 -        r->mtu = pn_mtu(v);
-+        r->mtu = pn_mtu(r, dlci, v);
++        r->mtu = pn_mtu(v, OUR_MTU);
          r->tx_credits = r->cfc ? v[7] & PN_K_MASK : 0;
          r->rx_credits = r->cfc ? RX_CREDITS : 0;
          r->dlc = DLC_W4_UA;
-@@ -311,7 +364,7 @@ static void frame_rx(const uint8_t *p, size_t n)
+@@ -295,8 +374,13 @@ static void frame_rx(const uint8_t *p, size_t n)
+         len |= (size_t)p[3] << 7;
+         h = 4;
+     }
++    bool dlc_cfc = r->cfc;
++#ifdef HAVE_BLUETOOTH_OBEX
++    if (is_obex_dlci(r, dlci))
++        dlc_cfc = r->obex_cfc;
++#endif
+     uint8_t credits = 0;
+-    if (type == UIH && (p[1] & PF) && dlci && r->cfc && h < n)
++    if (type == UIH && (p[1] & PF) && dlci && dlc_cfc && h < n)
+         credits = p[h++];
+     if (h + len + FCS_LEN > n ||
+         p[h + len] != fcs(p, type == UIH ? 2 : 3))
+@@ -310,12 +394,27 @@ static void frame_rx(const uint8_t *p, size_t n)
+                 r->state = RS_OPEN;
                  control_send(0, UA);
              }
++#ifdef HAVE_BLUETOOTH_OBEX
++        } else if (r->state == RS_OPEN && is_obex_dlci(r, dlci) &&
++                   r->obex_dlc == DLC_NONE) {
++            if (r->obex_dlci != dlci) { /* no parameter negotiation */
++                r->obex_dlci = dlci;
++                r->obex_cfc = false;
++                r->obex_mtu = DEFAULT_MTU;
++                r->obex_tx_credits = 0;
++                r->obex_rx_credits = 0;
++            }
++            control_send(dlci, UA);
++            obex_dlc_opened();
++#endif
          } else if (r->state == RS_OPEN && r->dlc == DLC_NONE &&
 -                   dlci >> 1 == HFP_AG_CHANNEL) {
-+                   (dlci >> 1 == HFP_AG_CHANNEL || is_obex_dlci(r, dlci))) {
++                   is_hfp_server_dlci(r, dlci)) {
              if (r->dlci != dlci) {      /* no parameter negotiation */
                  r->dlci = dlci;
                  r->cfc = false;
-@@ -343,8 +396,15 @@ static void frame_rx(const uint8_t *p, size_t n)
+                 r->mtu = DEFAULT_MTU;
++                r->tx_credits = 0;
++                r->rx_credits = 0;
+             }
+             control_send(dlci, UA);
+             dlc_opened();
+@@ -327,31 +426,63 @@ static void frame_rx(const uint8_t *p, size_t n)
+         if (!dlci && r->state == RS_W4_UA) {
+             r->state = RS_OPEN;
+             r->dlc = DLC_W4_PN;
+-            pn_send(true, PN_CFC_REQ, RX_CREDITS);
++            pn_send(r->dlci, r->mtu, true, PN_CFC_REQ, RX_CREDITS);
+         } else if (dlci && dlci == r->dlci && r->dlc == DLC_W4_UA) {
+             dlc_opened();
+         }
+         break;
+     case DM:
+-        if (!dlci || (dlci == r->dlci && r->dlc != DLC_OPEN)) {
+-            logf("bt: rfcomm dlci %u refused", dlci);
++        if (!dlci) {
++            logf("bt: rfcomm mux refused");
+             l2cap_close(r->l2);
++        } else if (dlci == r->dlci && r->dlc != DLC_OPEN) {
++            logf("bt: rfcomm dlci %u refused", dlci);
++            r->dlc = DLC_NONE;
++            r->dlci = 0;
++#ifdef HAVE_BLUETOOTH_OBEX
++            if (r->obex_dlc == DLC_NONE)
++#endif
++                l2cap_close(r->l2);
+         }
+         break;
+     case DISC:
+         control_send(dlci, UA);
          if (!dlci) {
              l2cap_close(r->l2);
-         } else if (dlci == r->dlci && r->dlc == DLC_OPEN) {
-+            bool obex = is_obex_dlci(r, dlci);
-             r->dlc = DLC_NONE;
--            hfp_closed();
 +#ifdef HAVE_BLUETOOTH_OBEX
-+            if (obex)
-+                obex_closed();
-+            else
++        } else if (is_obex_dlci(r, dlci) && dlci == r->obex_dlci &&
++                   r->obex_dlc == DLC_OPEN) {
++            r->obex_dlc = DLC_NONE;
++            r->obex_dlci = 0;
++            obex_closed();
 +#endif
-+                hfp_closed();
-+            (void)obex;
-             if (r->initiator)
+         } else if (dlci == r->dlci && r->dlc == DLC_OPEN) {
+             r->dlc = DLC_NONE;
++            r->dlci = 0;
+             hfp_closed();
+-            if (r->initiator)
++            if (r->initiator
++#ifdef HAVE_BLUETOOTH_OBEX
++                && r->obex_dlc == DLC_NONE
++#endif
++               )
                  l2cap_close(r->l2);
          }
-@@ -356,10 +416,24 @@ static void frame_rx(const uint8_t *p, size_t n)
+         break;
+     case UIH:
+         if (!dlci) {
+             mcc_rx(p, len);
++#ifdef HAVE_BLUETOOTH_OBEX
++        } else if (is_obex_dlci(r, dlci) && dlci == r->obex_dlci &&
++                   r->obex_dlc == DLC_OPEN) {
++            r->obex_tx_credits = MIN(r->obex_tx_credits + credits, 255);
++            if (len && r->obex_cfc && r->obex_rx_credits)
++                r->obex_rx_credits--;
++            if (len)
++                obex_rx(p, len);
++            if (r->obex_cfc && r->obex_rx_credits <= OBEX_RX_CREDITS - 3)
++                uih_send_dlc(dlci, true, &r->obex_tx_credits,
++                             &r->obex_rx_credits, OBEX_RX_CREDITS, 0);
++#endif
+         } else if (dlci == r->dlci && r->dlc == DLC_OPEN) {
              r->tx_credits = MIN(r->tx_credits + credits, 255);
              if (len && r->cfc && r->rx_credits)
-                 r->rx_credits--;
--            if (len)
--                hfp_rx(p, len);
--            if (r->cfc && r->rx_credits <= RX_CREDITS / 2)
+@@ -359,7 +490,8 @@ static void frame_rx(const uint8_t *p, size_t n)
+             if (len)
+                 hfp_rx(p, len);
+             if (r->cfc && r->rx_credits <= RX_CREDITS / 2)
 -                uih_send(dlci, 0);      /* more credits */
-+            if (len) {
-+#ifdef HAVE_BLUETOOTH_OBEX
-+                if (is_obex_dlci(r, dlci))
-+                    obex_rx(p, len);
-+                else
-+#endif
-+                    hfp_rx(p, len);
-+            }
-+            if (r->cfc) {
-+                uint8_t target = rx_credit_target(r);
-+                uint8_t low = (uint8_t)(target / 2);
-+#ifdef HAVE_BLUETOOTH_OBEX
-+                if (is_obex_dlci(r, dlci) && target > 3)
-+                    low = (uint8_t)(target - 3);
-+#endif
-+                if (r->rx_credits <= low)
-+                    uih_send(dlci, 0);      /* more credits */
-+            }
++                uih_send_dlc(dlci, true, &r->tx_credits, &r->rx_credits,
++                             RX_CREDITS, 0);
          }
          break;
      }
 diff --git a/firmware/bluetooth/sdp.c b/firmware/bluetooth/sdp.c
-index 4a79802..b78249b 100644
+index 4a79802b..b78249b9 100644
 --- a/firmware/bluetooth/sdp.c
 +++ b/firmware/bluetooth/sdp.c
 @@ -64,15 +64,24 @@
@@ -1443,7 +1643,7 @@ index 4a79802..b78249b 100644
  /* Our continuation state: 2 bytes, the offset reached in the list */
  #define CONT_LEN    2
 diff --git a/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c b/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
-index c211518..c562a0d 100644
+index c211518e..c562a0d5 100644
 --- a/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
 +++ b/firmware/target/arm/sl6801/yp3/bt-ctrl-yp3.c
 @@ -1162,7 +1162,11 @@ static const struct { uint32_t a, len; } zero_ranges[] = {
@@ -1459,7 +1659,7 @@ index c211518..c562a0d 100644
  #define FILTER_A      0x00802cf4u
  #define FILTER_B      0x00802d3au
 diff --git a/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c b/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
-index ce964e2..23e14d8 100644
+index ce964e20..23e14d81 100644
 --- a/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
 +++ b/firmware/target/arm/sl6801/yp3/bt-hci-yp3.c
 @@ -485,7 +485,11 @@ static unsigned pack_async(uint8_t *p, uint8_t code, uint8_t len)

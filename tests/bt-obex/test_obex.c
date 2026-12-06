@@ -208,6 +208,11 @@ struct rfcomm {
     bool cfc;
     uint8_t tx_credits, rx_credits;
     uint16_t mtu;
+    uint8_t obex_dlc;
+    uint8_t obex_dlci;
+    bool obex_cfc;
+    uint8_t obex_tx_credits, obex_rx_credits;
+    uint16_t obex_mtu;
 };
 
 struct hfp {
@@ -345,6 +350,7 @@ void obex_usb_connected(void);
 
 static uint8_t *real_rfcomm_data(void);
 static void real_rfcomm_send(size_t len);
+static void real_rfcomm_send_obex(size_t len);
 
 static uint8_t direct_tx_buf[256];
 static uint8_t *rfcomm_data(void)
@@ -352,10 +358,10 @@ static uint8_t *rfcomm_data(void)
     return use_real_rfcomm ? real_rfcomm_data() : direct_tx_buf;
 }
 
-static void rfcomm_send(size_t len)
+static void rfcomm_send_obex(size_t len)
 {
     if (use_real_rfcomm) {
-        real_rfcomm_send(len);
+        real_rfcomm_send_obex(len);
         return;
     }
     assert(cap_rfcomm_cnt < 16);
@@ -372,12 +378,14 @@ static void rfcomm_send(size_t len)
  * can toggle between direct OBEX tests and full RFCOMM integration tests). */
 #define rfcomm_data real_rfcomm_data
 #define rfcomm_send real_rfcomm_send
+#define rfcomm_send_obex real_rfcomm_send_obex
 #define bt_h_included 1
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "rfcomm_body.inc"
 #undef rfcomm_data
 #undef rfcomm_send
+#undef rfcomm_send_obex
 #include "sdp_body.inc"
 #pragma GCC diagnostic pop
 
@@ -964,8 +972,8 @@ static void test_sdp_and_rfcomm_integration(void)
     cap_l2cap_cnt = 0;
     rfcomm_event(&rf_c, CHAN_DATA, pn, sizeof pn);
     assert(cap_l2cap_cnt == 1);
-    /* Verify PN response negotiated OBEX_RFCOMM_MTU (1008) and k=7 */
-    assert(g_bt.rfcomm.mtu == OBEX_RFCOMM_MTU);
+    /* Verify PN response negotiated OBEX_RFCOMM_MTU (1011) and k=7 */
+    assert(g_bt.rfcomm.obex_mtu == OBEX_RFCOMM_MTU);
     assert(get_le16(cap_l2cap[0] + 3 + 2 + 4) == OBEX_RFCOMM_MTU);
     assert(cap_l2cap[0][3 + 2 + 7] == 7);
 
@@ -976,7 +984,7 @@ static void test_sdp_and_rfcomm_integration(void)
     rfcomm_event(&rf_c, CHAN_DATA, sabm4, sizeof sabm4);
     assert(obex_active());
     assert(hfp_open_cnt == 0);
-    assert(g_bt.rfcomm.rx_credits == OBEX_RX_CREDITS);
+    assert(g_bt.rfcomm.obex_rx_credits == OBEX_RX_CREDITS);
     assert(cap_l2cap_cnt == 2); /* UA, MSC */
 
     /* Remote sends UIH(dlci=4) containing OBEX CONNECT */
@@ -995,6 +1003,7 @@ static void test_sdp_and_rfcomm_integration(void)
     size_t rflen = cap_l2cap_len[0];
     size_t hdr = (rf[1] & 0x10) ? 4 : 3; /* credit byte if P/F set */
     assert(rflen >= hdr + 7 + 1);
+    assert((rf[0] >> 2) == 4);
     assert(rf[hdr] == 0xa0);
     assert(get_be16(rf + hdr + 5) == OBEX_MAX_PACKET);
 
@@ -1002,6 +1011,142 @@ static void test_sdp_and_rfcomm_integration(void)
     rfcomm_event(&rf_c, CHAN_CLOSED, NULL, 0);
     assert(!obex_active());
     assert(hfp_closed_cnt == 0);
+}
+
+static void test_rfcomm_hfp_and_obex_coexistence(void)
+{
+    /* Scenario A: Remote opens HFP (ch 1, dlci=2), then opens OBEX (ch 2, dlci=4)
+     * on the same RFCOMM multiplexer (PipeWire/BlueZ + blueman-sendto case). */
+    reset_env();
+    use_real_rfcomm = true;
+
+    struct l2cap_chan rf_c = { .lcid = 0x42, .rcid = 0x42, .psm = PSM_RFCOMM, .rmtu = 1021, .state = 3 };
+    rfcomm_event(&rf_c, CHAN_OPEN, NULL, 0);
+
+    uint8_t sabm0[4] = { 0x03, 0x3f, 0x01, 0 };
+    sabm0[3] = fcs(sabm0, 3);
+    rfcomm_event(&rf_c, CHAN_DATA, sabm0, sizeof sabm0);
+
+    /* Open HFP on dlci=2 (channel 1) */
+    uint8_t pn2[14] = {
+        0x03, 0xef, (uint8_t)((10 << 1) | 1),
+        0x83, (uint8_t)((8 << 1) | 1),
+        2, 0xf0, 7, 0, 127, 0, 0, 7,
+        0
+    };
+    pn2[13] = fcs(pn2, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, pn2, sizeof pn2);
+    assert(cap_l2cap_cnt == 1);
+
+    uint8_t sabm2[4] = { (uint8_t)(0x03 | (2 << 2)), 0x3f, 0x01, 0 };
+    sabm2[3] = fcs(sabm2, 3);
+    rfcomm_event(&rf_c, CHAN_DATA, sabm2, sizeof sabm2);
+    assert(hfp_open_cnt == 1);
+    assert(!obex_active());
+
+    /* Now remote sends PN + SABM for OBEX (ch 2, dlci=4) while HFP is open */
+    uint8_t pn4[14] = {
+        0x03, 0xef, (uint8_t)((10 << 1) | 1),
+        0x83, (uint8_t)((8 << 1) | 1),
+        4, 0xf0, 7, 0, (uint8_t)(1021 & 0xff), (uint8_t)(1021 >> 8), 0, 7,
+        0
+    };
+    pn4[13] = fcs(pn4, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, pn4, sizeof pn4);
+    assert(cap_l2cap_cnt == 1);
+    assert(g_bt.rfcomm.obex_mtu == OBEX_RFCOMM_MTU);
+    assert(g_bt.rfcomm.mtu == 127);
+
+    uint8_t sabm4[4] = { (uint8_t)(0x03 | (4 << 2)), 0x3f, 0x01, 0 };
+    sabm4[3] = fcs(sabm4, 3);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, sabm4, sizeof sabm4);
+    assert(obex_active());
+    assert(hfp_open_cnt == 1);
+    assert(cap_l2cap_cnt == 2); /* UA(4), MSC(4) */
+
+    /* Traffic on both DLCs routes independently */
+    uint8_t uih_obex[11] = {
+        (uint8_t)(0x03 | (4 << 2)), 0xef, (uint8_t)((7 << 1) | 1),
+        0x80, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00,
+        0
+    };
+    uih_obex[10] = fcs(uih_obex, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, uih_obex, sizeof uih_obex);
+    assert(g_bt.obex.connected);
+    assert(cap_l2cap_cnt == 1 && (cap_l2cap[0][0] >> 2) == 4);
+
+    uint8_t uih_hfp[7] = {
+        (uint8_t)(0x03 | (2 << 2)), 0xef, (uint8_t)((3 << 1) | 1),
+        'A', 'T', '\r',
+        0
+    };
+    uih_hfp[6] = fcs(uih_hfp, 2);
+    rfcomm_event(&rf_c, CHAN_DATA, uih_hfp, sizeof uih_hfp);
+    assert(hfp_rx_cnt == 1);
+
+    /* Close OBEX via DISC(4); HFP remains open and OBEX can reconnect */
+    uint8_t disc4[4] = { (uint8_t)(0x03 | (4 << 2)), 0x53, 0x01, 0 };
+    disc4[3] = fcs(disc4, 3);
+    rfcomm_event(&rf_c, CHAN_DATA, disc4, sizeof disc4);
+    assert(!obex_active());
+    assert(hfp_closed_cnt == 0);
+
+    rfcomm_event(&rf_c, CHAN_DATA, pn4, sizeof pn4);
+    rfcomm_event(&rf_c, CHAN_DATA, sabm4, sizeof sabm4);
+    assert(obex_active());
+
+    /* Closing L2CAP tears down both OBEX and HFP cleanly */
+    rfcomm_event(&rf_c, CHAN_CLOSED, NULL, 0);
+    assert(!obex_active());
+    assert(hfp_closed_cnt == 1);
+
+    /* Scenario B: Rockbox initiated the RFCOMM mux (initiator=true) for remote HFP
+     * on ch 2 (dlci=4, dir=0); remote opens our OBEX server ch 2 (dlci=5, dir=1). */
+    reset_env();
+    use_real_rfcomm = true;
+    g_bt.rfcomm.l2 = &rf_c;
+    g_bt.rfcomm.state = RS_OPEN;
+    g_bt.rfcomm.initiator = true;
+    g_bt.rfcomm.dlc = DLC_OPEN;
+    g_bt.rfcomm.dlci = 4; /* remote ch 2 (dir=0) */
+    g_bt.rfcomm.mtu = 127;
+
+    uint8_t pn5[14] = {
+        0x01, 0xef, (uint8_t)((10 << 1) | 1),
+        0x83, (uint8_t)((8 << 1) | 1),
+        5, 0xf0, 7, 0, (uint8_t)(1021 & 0xff), (uint8_t)(1021 >> 8), 0, 7,
+        0
+    };
+    pn5[13] = fcs(pn5, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, pn5, sizeof pn5);
+    assert(cap_l2cap_cnt == 1);
+    assert(g_bt.rfcomm.obex_dlci == 5);
+    assert(g_bt.rfcomm.obex_mtu == OBEX_RFCOMM_MTU);
+
+    uint8_t sabm5[4] = { (uint8_t)(0x01 | (5 << 2)), 0x3f, 0x01, 0 };
+    sabm5[3] = fcs(sabm5, 3);
+    rfcomm_event(&rf_c, CHAN_DATA, sabm5, sizeof sabm5);
+    assert(obex_active());
+
+    uint8_t uih5[11] = {
+        (uint8_t)(0x01 | (5 << 2)), 0xef, (uint8_t)((7 << 1) | 1),
+        0x80, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00,
+        0
+    };
+    uih5[10] = fcs(uih5, 2);
+    cap_l2cap_cnt = 0;
+    rfcomm_event(&rf_c, CHAN_DATA, uih5, sizeof uih5);
+    assert(g_bt.obex.connected);
+    assert(cap_l2cap_cnt == 1 && (cap_l2cap[0][0] >> 2) == 5);
+
+    rfcomm_event(&rf_c, CHAN_CLOSED, NULL, 0);
+    assert(!obex_active());
+    assert(hfp_closed_cnt == 1);
 }
 
 int main(void)
@@ -1017,6 +1162,7 @@ int main(void)
     test_large_streaming_and_1byte_chunks();
     test_low_memory_fallbacks();
     test_sdp_and_rfcomm_integration();
+    test_rfcomm_hfp_and_obex_coexistence();
     assert(host_alloc_live == 0);
 
     printf("ALL BT-OBEX TESTS PASSED\n");
