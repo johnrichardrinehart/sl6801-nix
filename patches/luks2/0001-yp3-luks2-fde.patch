@@ -74,10 +74,10 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..a23f1b52
+index 00000000..b93d7f76
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1475 @@
+@@ -0,0 +1,1565 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
@@ -229,20 +229,40 @@ index 00000000..a23f1b52
 +{
 +    (void)ctx;
 +    uint8_t *p = (uint8_t *)buf;
++    if (count == 0u)
++        return 0;
++    if (luks_data_lba + lba + count - 1u > 0xffffffffULL)
++        return -1;
++
++    if (write) {
++        /* Batch up to 32 sectors (16 KiB = DMA_MAX_BLOCKS) into aligned pluginbuf
++         * so SD writes use multi-block CMD25 DMA instead of single-sector CMD24. */
++        uint8_t *cipher = (uint8_t *)(((uintptr_t)pluginbuf + 3u) & ~(uintptr_t)3u);
++        const uint32_t max_batch = 32u;
++        uint32_t done = 0u;
++        while (done < count) {
++            uint32_t n = count - done;
++            if (n > max_batch)
++                n = max_batch;
++            for (uint32_t j = 0u; j < n; j++) {
++                yp3_luks_crypt_sector(lba + done + j,
++                                      p + (size_t)(done + j) * 512u,
++                                      cipher + (size_t)j * 512u, true);
++            }
++            uint32_t phys = (uint32_t)(luks_data_lba + lba + done);
++            if (yp3_sd_raw_write(phys, n, cipher) != 0)
++                return -1;
++            done += n;
++        }
++        return 0;
++    }
++
 +    uint8_t tmp[512];
 +    for (uint32_t i = 0; i < count; i++) {
 +        uint64_t phys = luks_data_lba + lba + i;
-+        if (phys > 0xffffffffULL)
++        if (yp3_sd_raw_read((uint32_t)phys, 1u, tmp) != 0)
 +            return -1;
-+        if (write) {
-+            yp3_luks_crypt_sector(lba + i, p + (size_t)i * 512u, tmp, true);
-+            if (yp3_sd_raw_write((uint32_t)phys, 1u, tmp) != 0)
-+                return -1;
-+        } else {
-+            if (yp3_sd_raw_read((uint32_t)phys, 1u, tmp) != 0)
-+                return -1;
-+            yp3_luks_crypt_sector(lba + i, tmp, p + (size_t)i * 512u, false);
-+        }
++        yp3_luks_crypt_sector(lba + i, tmp, p + (size_t)i * 512u, false);
 +    }
 +    return 0;
 +}
@@ -405,26 +425,78 @@ index 00000000..a23f1b52
 +    const char *title;
 +    const char *subtitle;
 +    uint32_t last_pct;
++    long start_tick;
++    long last_draw_tick;
++    bool started;
 +};
++
++static void luks_display_keep_awake(bool enable)
++{
++    int tmo = enable ? 0 : 5;
++    backlight_set_timeout(tmo);
++#if CONFIG_CHARGING
++    backlight_set_timeout_plugged(tmo);
++#endif
++    if (enable) {
++        backlight_on();
++        reset_poweroff_timer();
++    }
++    yield();
++}
 +
 +static void progress_cb_lcd(void *ctx, uint32_t done, uint32_t total)
 +{
 +    struct progress_ui_ctx *p = (struct progress_ui_ctx *)ctx;
++    reset_poweroff_timer();
 +    yield(); /* Keep recovery watchdog heartbeat alive */
 +    if (!p || total == 0u)
 +        return;
-+    uint32_t pct = (done * 100u) / total;
-+    /* Redraw at 0%, 100%, or every 5% step so SPI LCD DMA doesn't dominate */
-+    if (done > 0u && done < total && p->last_pct <= 100u && pct < p->last_pct + 5u)
++
++    long now = current_tick;
++    if (!p->started || done == 0u) {
++        p->started = true;
++        p->start_tick = now;
++        p->last_draw_tick = now - HZ;
++    }
++
++    uint32_t pct = (uint32_t)(((uint64_t)done * 100u) / (uint64_t)total);
++    if (pct > 100u)
++        pct = 100u;
++
++    /* Redraw on every 1% step, on 0%/100%, or once per second to tick ETA */
++    bool tick_due = (now - p->last_draw_tick) >= HZ;
++    if (done > 0u && done < total && pct == p->last_pct && !tick_due)
 +        return;
 +    p->last_pct = pct;
++    p->last_draw_tick = now;
++    backlight_on();
 +
 +    lcd_clear_display();
 +    draw_header_bar(true, p->title);
 +    if (p->subtitle)
 +        lcd_puts(0, 4, p->subtitle);
 +    draw_progress_bar(64, pct);
-+    lcd_putsf(0, 11, "       %3u%%", (unsigned)pct);
++
++    long elapsed = now - p->start_tick;
++    if (elapsed < 0)
++        elapsed = 0;
++
++    if (done >= total) {
++        uint32_t el_s = (uint32_t)(elapsed / HZ);
++        lcd_putsf(0, 11, "  100%%  Done (%us)", (unsigned)el_s);
++    } else if (done > 0u && elapsed >= (HZ / 2)) {
++        uint64_t rem_ticks = ((uint64_t)elapsed * (uint64_t)(total - done)) / (uint64_t)done;
++        uint32_t rem_s = (uint32_t)((rem_ticks + (uint64_t)HZ - 1u) / (uint64_t)HZ);
++        if (rem_s >= 60u) {
++            lcd_putsf(0, 11, "  %3u%%  ETA %um %02us",
++                      (unsigned)pct, (unsigned)(rem_s / 60u), (unsigned)(rem_s % 60u));
++        } else {
++            lcd_putsf(0, 11, "  %3u%%  ETA %2us",
++                      (unsigned)pct, (unsigned)rem_s);
++        }
++    } else {
++        lcd_putsf(0, 11, "  %3u%%  ETA --s", (unsigned)pct);
++    }
 +    lcd_update();
 +}
 +
@@ -1294,9 +1366,12 @@ index 00000000..a23f1b52
 +{
 +    struct entropy_pool ep;
 +    entropy_init(&ep);
++    luks_display_keep_awake(true);
 +
-+    if (!confirm_encrypt_empty_sd(&ep))
++    if (!confirm_encrypt_empty_sd(&ep)) {
++        luks_display_keep_awake(false);
 +        return;
++    }
 +
 +    enum luks2_decoy_mode decoy = choose_decoy_screen(&ep);
 +    struct luks2_knock_config knock;
@@ -1365,6 +1440,7 @@ index 00000000..a23f1b52
 +        lcd_update();
 +        sleep(HZ * 3);
 +        free_boot_argon_mem(&ba);
++        luks_display_keep_awake(false);
 +        return;
 +    }
 +
@@ -1393,6 +1469,7 @@ index 00000000..a23f1b52
 +        lcd_putsf(0, 6, "Error code: %d", rc);
 +        lcd_update();
 +        sleep(HZ * 3);
++        luks_display_keep_awake(false);
 +        return;
 +    }
 +
@@ -1407,8 +1484,12 @@ index 00000000..a23f1b52
 +    progress_cb_lcd(&fui, 0u, 100u);
 +
 +    uint64_t logical_sec = (uint64_t)total_sec - luks_data_lba;
++    /* Pass disjoint upper 16 KiB of idle pluginbuf for 32-sector CMD25 batching;
++     * active_xts_sd_io uses lower 16 KiB of pluginbuf as XTS ciphertext staging. */
 +    rc = luks2_format_fat32(active_xts_sd_io, NULL, logical_sec, "ROCS_LUKS",
++                            pluginbuf + 32768u, 16384u,
 +                            progress_cb_lcd, &fui);
++    luks2_memzero(pluginbuf, 49152u);
 +
 +    lcd_clear_display();
 +    if (rc == LUKS2_OK) {
@@ -1451,6 +1532,7 @@ index 00000000..a23f1b52
 +            break;
 +    }
 +    luks2_memzero(pass_target, sizeof(pass_target));
++    luks_display_keep_awake(false);
 +}
 +
 +static __attribute__((noinline)) enum yp3_luks_boot_rc run_unlock_flow(void)
@@ -1461,6 +1543,7 @@ index 00000000..a23f1b52
 +    luks2_memzero(pluginbuf, LUKS2_HDR_SIZE);
 +
 +    if (prc != LUKS2_OK) {
++        luks_display_keep_awake(true);
 +        lcd_clear_display();
 +        draw_header_bar(true, "LUKS2 HEADER ERR");
 +        lcd_putsf(0, 3, "Status: %d", prc);
@@ -1471,13 +1554,17 @@ index 00000000..a23f1b52
 +        button_clear_queue();
 +        for (;;) {
 +            long ev = button_get(true);
-+            if (ev == (BUTTON_UP | BUTTON_REL))
++            if (ev == (BUTTON_UP | BUTTON_REL)) {
++                luks_display_keep_awake(false);
 +                return YP3_LUKS_BOOT_USB;
++            }
 +        }
 +    }
 +
 +    if (info.knock.present)
 +        wait_for_knock_decoy(&info.knock);
++
++    luks_display_keep_awake(true);
 +
 +    char pass[MAX_PASS_BYTES];
 +    size_t pass_len = 0u;
@@ -1488,8 +1575,10 @@ index 00000000..a23f1b52
 +        enum word_prompt_rc pr = prompt_word_passphrase("LOCKED", status_msg,
 +                                                        true, 0u, NULL,
 +                                                        pass, &pass_len);
-+        if (pr == WORD_PROMPT_USB)
++        if (pr == WORD_PROMPT_USB) {
++            luks_display_keep_awake(false);
 +            return YP3_LUKS_BOOT_USB;
++        }
 +
 +        struct boot_argon_alloc ba;
 +        uint32_t need_mem = info.max_kdf_mem_kib > 0u
@@ -1525,6 +1614,7 @@ index 00000000..a23f1b52
 +        if (urc == LUKS2_OK) {
 +            install_luks_key(&res);
 +            luks2_memzero(&res, sizeof(res));
++            luks_display_keep_awake(false);
 +            return YP3_LUKS_BOOT_OK;
 +        }
 +
@@ -1598,7 +1688,7 @@ index 00000000..887ed176
 +#endif /* YP3_LUKS2_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.c b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 new file mode 100644
-index 00000000..8932dac3
+index 00000000..f920d829
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
 @@ -0,0 +1,988 @@
@@ -2209,8 +2299,8 @@ index 00000000..8932dac3
 +
 +    uint32_t q = m_blocks;
 +    uint32_t seg_len = q / 4u;
-+    uint32_t total_steps = t_cost * 4u;
-+    uint32_t done_steps = 0;
++    uint32_t total_steps = t_cost * q;
++    uint32_t done_steps = 2u; /* blocks 0 and 1 already filled */
 +
 +    for (uint32_t pass = 0; pass < t_cost; pass++) {
 +        for (uint32_t slice = 0; slice < 4u; slice++) {
@@ -2264,10 +2354,10 @@ index 00000000..8932dac3
 +                                  argon2_blk(mem, curr),
 +                                  pass > 0u,
 +                                  tmp_r, tmp_z);
++                done_steps++;
++                if (progress_cb && ((done_steps & 7u) == 0u || done_steps == total_steps))
++                    progress_cb(progress_ctx, done_steps, total_steps);
 +            }
-+            done_steps++;
-+            if (progress_cb)
-+                progress_cb(progress_ctx, done_steps, total_steps);
 +        }
 +    }
 +
@@ -2727,10 +2817,10 @@ index 00000000..298c3cfa
 +#endif /* YP3_LUKS2_CRYPTO_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.c b/firmware/target/arm/sl6801/yp3/luks2_format.c
 new file mode 100644
-index 00000000..657ca1b0
+index 00000000..9267eeb7
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.c
-@@ -0,0 +1,1758 @@
+@@ -0,0 +1,1797 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -3756,6 +3846,7 @@ index 00000000..657ca1b0
 +#endif
 +
 +static LUKS2_NOINLINE int format_write_keyslot(luks2_io_fn io, void *io_ctx,
++                                               uint8_t *scratch_16k,
 +                                               const uint8_t slot_key[LUKS2_XTS_KEY_SIZE],
 +                                               const uint8_t master_key[LUKS2_XTS_KEY_SIZE],
 +                                               struct luks2_prng *rng)
@@ -3764,40 +3855,47 @@ index 00000000..657ca1b0
 +    luks2_xts_set_key(&xts, slot_key);
 +
 +    uint8_t d[LUKS2_XTS_KEY_SIZE];
-+    uint8_t sec[LUKS2_SECTOR_SIZE];
 +    memset(d, 0, sizeof(d));
 +
 +    uint64_t ks_lba = LUKS2_KEYSLOTS_OFFSET / 512u;
 +    uint32_t ks_sectors = LUKS2_KEYSLOT0_SIZE / 512u; /* 256 sectors */
++    const uint32_t batch_max = LUKS2_HDR_SIZE / 512u; /* 32 sectors = 16 KiB */
 +    uint32_t stripe_idx = 0u;
 +    int rc = LUKS2_OK;
 +
-+    for (uint32_t s = 0u; s < ks_sectors; s++) {
-+        memset(sec, 0, sizeof(sec));
-+        for (unsigned off = 0u; off + LUKS2_XTS_KEY_SIZE <= 512u &&
-+             stripe_idx < LUKS2_DEFAULT_STRIPES;
-+             off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
-+            uint8_t *slot_buf = sec + off;
-+            if (stripe_idx + 1u < LUKS2_DEFAULT_STRIPES) {
-+                prng_bytes(rng, slot_buf, LUKS2_XTS_KEY_SIZE);
-+                for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
-+                    d[b] ^= slot_buf[b];
-+                luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
-+            } else {
-+                for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
-+                    slot_buf[b] = (uint8_t)(d[b] ^ master_key[b]);
++    for (uint32_t s = 0u; s < ks_sectors; ) {
++        uint32_t n = ks_sectors - s;
++        if (n > batch_max)
++            n = batch_max;
++        memset(scratch_16k, 0, (size_t)n * LUKS2_SECTOR_SIZE);
++        for (uint32_t j = 0u; j < n; j++) {
++            uint8_t *sec = scratch_16k + (size_t)j * LUKS2_SECTOR_SIZE;
++            for (unsigned off = 0u; off + LUKS2_XTS_KEY_SIZE <= 512u &&
++                 stripe_idx < LUKS2_DEFAULT_STRIPES;
++                 off += LUKS2_XTS_KEY_SIZE, stripe_idx++) {
++                uint8_t *slot_buf = sec + off;
++                if (stripe_idx + 1u < LUKS2_DEFAULT_STRIPES) {
++                    prng_bytes(rng, slot_buf, LUKS2_XTS_KEY_SIZE);
++                    for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
++                        d[b] ^= slot_buf[b];
++                    luks2_af_diffuse_sha256(d, LUKS2_XTS_KEY_SIZE);
++                } else {
++                    for (unsigned b = 0u; b < LUKS2_XTS_KEY_SIZE; b++)
++                        slot_buf[b] = (uint8_t)(d[b] ^ master_key[b]);
++                }
 +            }
++            luks2_xts_crypt_sector(&xts, (uint64_t)(s + j), sec, sec, true);
 +        }
-+        luks2_xts_crypt_sector(&xts, (uint64_t)s, sec, sec, true);
-+        if (io(io_ctx, ks_lba + s, 1u, sec, true) != 0) {
++        if (io(io_ctx, ks_lba + s, n, scratch_16k, true) != 0) {
 +            rc = LUKS2_ERR_IO;
 +            break;
 +        }
++        s += n;
 +    }
 +
 +    luks2_memzero(&xts, sizeof(xts));
 +    luks2_memzero(d, sizeof(d));
-+    luks2_memzero(sec, sizeof(sec));
++    luks2_memzero(scratch_16k, LUKS2_HDR_SIZE);
 +    return rc;
 +}
 +
@@ -3983,8 +4081,8 @@ index 00000000..657ca1b0
 +        return LUKS2_ERR_MEM_TOO_HIGH;
 +    }
 +
-+    /* 2. Stream AFsplit + AES-128-XTS to keyslot 0 */
-+    rc = format_write_keyslot(io, io_ctx, slot_key, master_key, &rng);
++    /* 2. Stream AFsplit + AES-128-XTS to keyslot 0 (batched in scratch_16k) */
++    rc = format_write_keyslot(io, io_ctx, scratch_16k, slot_key, master_key, &rng);
 +    luks2_memzero(slot_key, sizeof(slot_key));
 +    luks2_memzero(&rng, sizeof(rng));
 +    if (rc != LUKS2_OK) {
@@ -4118,9 +4216,32 @@ index 00000000..657ca1b0
 +/* ------------------------------------------------------------------ */
 +/* Minimal FAT32 superfloppy formatter (verified against fsck.fat)     */
 +
++static int write_zero_run(luks2_io_fn io, void *io_ctx, uint64_t start_lba,
++                          uint32_t count, uint8_t *zbuf, uint32_t batch_sec,
++                          uint32_t *done_work, uint32_t total_work,
++                          luks2_progress_fn progress_cb, void *progress_ctx)
++{
++    uint32_t rem = count;
++    uint64_t lba = start_lba;
++    while (rem > 0u) {
++        uint32_t n = rem > batch_sec ? batch_sec : rem;
++        if (io(io_ctx, lba, n, zbuf, true) != 0)
++            return LUKS2_ERR_IO;
++        lba += n;
++        rem -= n;
++        if (done_work) {
++            *done_work += n;
++            if (progress_cb)
++                progress_cb(progress_ctx, *done_work, total_work);
++        }
++    }
++    return LUKS2_OK;
++}
++
 +int luks2_format_fat32(luks2_io_fn io, void *io_ctx,
 +                       uint64_t logical_sectors,
 +                       const char *volume_label,
++                       uint8_t *scratch_buf, size_t scratch_bytes,
 +                       luks2_progress_fn progress_cb, void *progress_ctx)
 +{
 +    if (!io || logical_sectors < 66600u || logical_sectors > 0xffffffffULL)
@@ -4174,7 +4295,15 @@ index 00000000..657ca1b0
 +
 +    uint8_t sec[512];
 +    uint8_t zero_sec[512];
-+    memset(zero_sec, 0, sizeof(zero_sec));
++    uint8_t *zbuf = zero_sec;
++    uint32_t batch_sec = 1u;
++    if (scratch_buf && scratch_bytes >= 512u) {
++        batch_sec = (uint32_t)(scratch_bytes / 512u);
++        if (batch_sec > 32u)
++            batch_sec = 32u;
++        zbuf = scratch_buf;
++    }
++    memset(zbuf, 0, (size_t)batch_sec * 512u);
 +
 +    /* 1. Build VBR (LBA 0 and backup at LBA 6) */
 +    memset(sec, 0, sizeof(sec));
@@ -4227,13 +4356,13 @@ index 00000000..657ca1b0
 +    if (io(io_ctx, 1u, 1u, sec, true) != 0) return LUKS2_ERR_IO;
 +    if (io(io_ctx, 7u, 1u, sec, true) != 0) return LUKS2_ERR_IO;
 +
-+    /* Zero remaining reserved sectors (2..5 and 8..31) */
-+    for (uint32_t lba = 2u; lba < rsvd; lba++) {
-+        if (lba == 6u || lba == 7u)
-+            continue;
-+        if (io(io_ctx, lba, 1u, zero_sec, true) != 0)
-+            return LUKS2_ERR_IO;
-+    }
++    /* Zero remaining reserved sectors (2..5 and 8..31) in two batched runs */
++    if (write_zero_run(io, io_ctx, 2u, 4u, zbuf, batch_sec,
++                       NULL, 0u, NULL, NULL) != LUKS2_OK)
++        return LUKS2_ERR_IO;
++    if (write_zero_run(io, io_ctx, 8u, rsvd - 8u, zbuf, batch_sec,
++                       NULL, 0u, NULL, NULL) != LUKS2_OK)
++        return LUKS2_ERR_IO;
 +
 +    /* 3. Write FAT1 and FAT2 */
 +    uint32_t total_work = 2u * fat_sz + spc;
@@ -4248,14 +4377,14 @@ index 00000000..657ca1b0
 +        put_le32(sec + 8u, 0x0fffffffu); /* root cluster EOC */
 +        if (io(io_ctx, fat_base, 1u, sec, true) != 0) return LUKS2_ERR_IO;
 +        done_work++;
++        if (progress_cb)
++            progress_cb(progress_ctx, done_work, total_work);
 +
-+        for (uint32_t s = 1u; s < fat_sz; s++) {
-+            if (io(io_ctx, fat_base + s, 1u, zero_sec, true) != 0)
-+                return LUKS2_ERR_IO;
-+            done_work++;
-+            if (progress_cb && ((done_work & 0x7fu) == 0u || done_work == total_work))
-+                progress_cb(progress_ctx, done_work, total_work);
-+        }
++        if (fat_sz > 1u &&
++            write_zero_run(io, io_ctx, fat_base + 1u, fat_sz - 1u,
++                           zbuf, batch_sec, &done_work, total_work,
++                           progress_cb, progress_ctx) != LUKS2_OK)
++            return LUKS2_ERR_IO;
 +    }
 +
 +    /* 4. Write root directory cluster (volume label entry + zeros) */
@@ -4273,11 +4402,11 @@ index 00000000..657ca1b0
 +    if (io(io_ctx, root_base, 1u, sec, true) != 0)
 +        return LUKS2_ERR_IO;
 +    done_work++;
-+    for (uint32_t s = 1u; s < spc; s++) {
-+        if (io(io_ctx, root_base + s, 1u, zero_sec, true) != 0)
-+            return LUKS2_ERR_IO;
-+        done_work++;
-+    }
++    if (spc > 1u &&
++        write_zero_run(io, io_ctx, root_base + 1u, spc - 1u,
++                       zbuf, batch_sec, &done_work, total_work,
++                       progress_cb, progress_ctx) != LUKS2_OK)
++        return LUKS2_ERR_IO;
 +    if (progress_cb)
 +        progress_cb(progress_ctx, total_work, total_work);
 +    return LUKS2_OK;
@@ -4491,10 +4620,10 @@ index 00000000..657ca1b0
 +}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.h b/firmware/target/arm/sl6801/yp3/luks2_format.h
 new file mode 100644
-index 00000000..3c341f4b
+index 00000000..55b68be9
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.h
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,233 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -4673,10 +4802,12 @@ index 00000000..3c341f4b
 +/*
 + * Write a minimal valid FAT32 superfloppy filesystem over logical sectors
 + * [0 .. logical_sectors - 1]. io callback may already be encrypting via XTS.
++ * Optional scratch_buf (>= 512 bytes) enables batched multi-sector writes.
 + */
 +int luks2_format_fat32(luks2_io_fn io, void *io_ctx,
 +                       uint64_t logical_sectors,
 +                       const char *volume_label,
++                       uint8_t *scratch_buf, size_t scratch_bytes,
 +                       luks2_progress_fn progress_cb, void *progress_ctx);
 +
 +/* ------------------------------------------------------------------ */

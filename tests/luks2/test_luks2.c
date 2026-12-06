@@ -309,7 +309,9 @@ static void test_format_for_cryptsetup(const char *img_path,
     luks2_xts_set_key(&xw.xts, fmt_res.master_key);
 
     uint64_t logical_sec = total_sec - fmt_res.data_offset_lba;
-    rc = luks2_format_fat32(xts_file_io, &xw, logical_sec, "ROCS_LUKS", NULL, NULL);
+    uint8_t fat_scratch[16384];
+    rc = luks2_format_fat32(xts_file_io, &xw, logical_sec, "ROCS_LUKS",
+                            fat_scratch, sizeof(fat_scratch), NULL, NULL);
     assert(rc == LUKS2_OK);
 
     /* Confirm empty-FAT32 detector sees it as empty through XTS, NOT on raw ciphertext */
@@ -355,7 +357,7 @@ static void test_empty_fat32_detector(void)
     assert(!luks2_detect_empty_fat32(file_io, &fb, total_sec));
 
     /* Superfloppy empty FAT32 -> TRUE */
-    assert(luks2_format_fat32(file_io, &fb, total_sec, "EMPTY_SD", NULL, NULL) == LUKS2_OK);
+    assert(luks2_format_fat32(file_io, &fb, total_sec, "EMPTY_SD", NULL, 0u, NULL, NULL) == LUKS2_OK);
     assert(luks2_detect_empty_fat32(file_io, &fb, total_sec));
 
     /* Add a volume label entry in root dir -> still TRUE (empty) */
