@@ -1,0 +1,62 @@
+# sl6801-nix
+
+Reproducible Nix flake for building Smartlink SL6801 (`yp3`) Rockbox firmware variants, the native SDL simulator, and USB flashing tools.
+
+## Hardware target
+
+- **SoC:** Smartlink SL6801 (dual ARM Cortex-M4, 512 KiB SRAM, 2 MiB XIP SPI NOR flash)
+- **Display:** 128x160 RGB565 (`GC9106`)
+- **Stock firmware family:** `yp3_2.0.43` (board `T90026`)
+- **Features in the `yp3` Rockbox port:** Bluetooth (A2DP, SBC, HID), FM radio with RDS, microphone and FM recording, USB Mass Storage (`1209:0001`), and XIP audio codecs
+
+## Outputs
+
+```console
+nix build .#rockbox-yp3-firmware      # release firmware, XIP codecs, card tree, and rockslop package
+nix build .#rockbox-yp3-firmware-dev  # development firmware with dev log and recovery hooks
+nix run   .#rockbox-yp3-sim           # native Linux SDL simulator (128x160)
+nix build .#smtlink-dump              # USB flash dumper and flasher (301a:2800 / 301a:2801)
+nix build .#fwhelper                  # flash image scanner and dump2fw converter
+```
+
+## Development workflow
+
+```console
+nix fmt                               # format and lint all tracked files
+nix flake check                       # run sandboxed checks and package builds
+nix develop                           # enter the development shell
+```
+
+## Defining firmware variants
+
+Use `flake.lib.mkRockboxYp3Variant` to build custom variants with extra C preprocessor defines or source patches:
+
+```nix
+mkRockboxYp3Variant {
+  inherit pkgs rockboxSrc rockslopSrc;
+  variantName = "custom";
+  extraDefines = [ "-DMY_FEATURE" ];
+  patches = [ ./patches/my-change.patch ];
+}
+```
+
+## Backing up stock flash
+
+Always dump the original 2 MiB internal SPI NOR flash twice and compare checksums before flashing custom firmware.
+
+1. If Linux `usb-storage` triggers a watchdog loop on stock `301a:2801`, ignore it temporarily:
+
+   ```console
+   echo "301a:2801:i,301a:2800:i" | sudo tee /sys/module/usb_storage/parameters/quirks
+   ```
+
+2. Dump and verify the flash in bootloader mode (`301a:2800`):
+
+   ```console
+   sudo smtlink-dump init flash_id read_flash 0 2M stock-pass1.bin read_flash 0 2M stock-pass2.bin check_flash 0 2M
+   cmp stock-pass1.bin stock-pass2.bin
+   ```
+
+## Bluetooth file transfer
+
+See [docs/bluetooth-transfer.md](docs/bluetooth-transfer.md) for the OBEX Object Push (`0x1105`) design over the existing RFCOMM and SDP stack.

@@ -1,0 +1,97 @@
+{
+  description = "Nix flake for Smartlink SL6801 Rockbox firmware variants, SDL simulator, and flashing tools";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    flake-parts = {
+      url = "github:hercules-ci/flake-parts";
+      inputs.nixpkgs-lib.follows = "nixpkgs";
+    };
+
+    rockbox-yp3 = {
+      url = "github:jaydens-tasty-slop/rockbox/822b9f5e999122bc25738fc9746bb7a17bb48fa6";
+      flake = false;
+    };
+
+    smartlink-flash = {
+      url = "github:ilyakurdyukov/smartlink_flash";
+      flake = false;
+    };
+
+    rockslop = {
+      url = "github:jaydens-tasty-slop/rockslop/c8d94fd1f3a7e2136ea8106cd71cc509fd08941a";
+      flake = false;
+    };
+  };
+
+  outputs =
+    inputs@{ flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+
+      imports = [ inputs.flake-parts.flakeModules.partitions ];
+
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = import ./nix/flake/dev-partition.nix;
+      };
+
+      flake.lib = {
+        mkRockboxYp3Variant = import ./nix/lib/mk-rockbox-yp3-variant.nix;
+      };
+
+      perSystem =
+        { pkgs, ... }:
+        let
+          mkVariant =
+            args:
+            import ./nix/lib/mk-rockbox-yp3-variant.nix (
+              {
+                inherit pkgs;
+                rockboxSrc = inputs.rockbox-yp3;
+                rockslopSrc = inputs.rockslop;
+              }
+              // args
+            );
+        in
+        {
+          packages = rec {
+            smtlink-dump = pkgs.callPackage ./nix/packages/smtlink-dump.nix {
+              src = inputs.smartlink-flash;
+            };
+
+            fwhelper = pkgs.callPackage ./nix/packages/fwhelper.nix {
+              src = inputs.smartlink-flash;
+            };
+
+            rockbox-yp3-firmware = mkVariant {
+              variantName = "release";
+              enableRecoveryWatchdog = true;
+            };
+
+            rockbox-yp3-firmware-dev = mkVariant {
+              variantName = "dev";
+              enableRecoveryWatchdog = true;
+              enableDevLog = true;
+            };
+
+            rockbox-yp3-sim = mkVariant {
+              variantName = "sim";
+              simulator = true;
+            };
+
+            default = rockbox-yp3-firmware;
+          };
+        };
+    };
+}
