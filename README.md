@@ -31,12 +31,12 @@ Run one command to flash firmware, verify checksums, reboot the player, wait for
 
 ```console
 nix run .#deploy-yp3                  # full flash + /.rockbox install (rockbox-yp3-bt-obex)
-nix run .#deploy-yp3 -- --flash-only  # flash, verify CRC-16, and reboot without touching the SD card
+nix run .#deploy-yp3 -- --flash-only  # flash changed sectors, verify CRCs, and reboot without touching SD
 nix run .#deploy-yp3 -- --card-only   # wait for USB storage and install /.rockbox without flashing
 nix run .#deploy-yp3 -- --boot-only   # reboot a player stuck in ROM USB mode (301a:2800) into Rockbox
 ```
 
-The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, verifies both firmware and bootloader CRC-16 checksums before reboot, and supports plain FAT32 and LUKS2 SD cards. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
+The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, flashes changed 4 KiB sectors via the `svc.bin` ROM service payload (working in both direct and watchdog-return ROM states), verifies firmware and bootloader sector CRC-32 checksums before reboot, and supports plain FAT32 and LUKS2 SD cards. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
 
 ## Typed Rockbox configuration
 

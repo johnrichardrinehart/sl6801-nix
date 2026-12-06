@@ -167,13 +167,11 @@
             deploy-yp3-firmware = mkDeployer {
               name = "deploy-yp3-firmware";
               firmware = rockbox-yp3-firmware;
-              inherit smtlink-dump;
             };
 
             deploy-yp3-bt-obex = mkDeployer {
               name = "deploy-yp3-bt-obex";
               firmware = rockbox-yp3-bt-obex;
-              inherit smtlink-dump;
             };
 
             deploy-yp3 = deploy-yp3-bt-obex;
