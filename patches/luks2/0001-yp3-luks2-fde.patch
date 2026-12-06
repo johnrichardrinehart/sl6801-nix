@@ -74,15 +74,16 @@ index d43aa9ed..1e1c87aa 100644
  #define HAVE_SEMAPHORE_OBJECTS
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
 new file mode 100644
-index 00000000..96938061
+index 00000000..b641e849
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1463 @@
+@@ -0,0 +1,1470 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
-+ * gate, BIP-39 fuzzy 4-bucket trie word passphrase picker, empty-FAT32
-+ * on-device bootstrap with tap-to-shuffle generation, and USB raw passthrough.
++ * gate, BIP-39 bit-parallel fuzzy 4-bucket trie word passphrase picker,
++ * empty-FAT32 on-device bootstrap with tap-to-shuffle generation, and USB raw
++ * passthrough.
 + */
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -337,7 +338,7 @@ index 00000000..96938061
 +    }
 +}
 +
-+static void entropy_add_edge(struct entropy_pool *ep, uint8_t mask)
++static void entropy_add_event(struct entropy_pool *ep, long btn_ev)
 +{
 +    if (!ep)
 +        return;
@@ -347,13 +348,12 @@ index 00000000..96938061
 +        (uint32_t)now,
 +        (uint32_t)(now >> 32),
 +        REG(ADC_KEY_SAMPLE),
-+        (uint32_t)mask
++        (uint32_t)btn_ev
 +    };
 +    luks2_blake2b_update(&ep->b2b, rec, sizeof(rec));
 +    ep->edges++;
 +}
 +
-+/* Snapshot 64-byte seed without finalizing the live pool (for shuffle). */
 +static void entropy_snapshot(const struct entropy_pool *ep, uint8_t seed64[64])
 +{
 +    struct luks2_blake2b_ctx copy = ep->b2b;
@@ -372,30 +372,10 @@ index 00000000..96938061
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* LCD & Button Helpers (128x160, FONT_SYSFIXED 6x8 = 21 cols x 20 r)  */
-+
-+static uint8_t read_btn_mask(void)
-+{
-+    int raw = button_status();
-+    uint8_t m = 0;
-+    if (raw & BUTTON_UP)     m |= LUKS2_BTN_UP;
-+    if (raw & BUTTON_DOWN)   m |= LUKS2_BTN_DOWN;
-+    if (raw & BUTTON_LEFT)   m |= LUKS2_BTN_LEFT;
-+    if (raw & BUTTON_RIGHT)  m |= LUKS2_BTN_RIGHT;
-+    if (raw & BUTTON_SELECT) m |= LUKS2_BTN_CENTER;
-+    return m;
-+}
-+
-+static void wait_all_buttons_released(void)
-+{
-+    while (read_btn_mask() != 0u)
-+        sleep(2);
-+    button_clear_queue();
-+}
++/* LCD helpers (128x160, FONT_SYSFIXED 6x8 = 21 cols x 20 rows)        */
 +
 +static void draw_padlock_icon(int x, int y)
 +{
-+    /* Compact 8x8 padlock fitting cleanly inside row 0 */
 +    lcd_drawrect(x + 1, y, 6, 4);
 +    lcd_fillrect(x, y + 3, 8, 5);
 +}
@@ -447,113 +427,149 @@ index 00000000..96938061
 +    lcd_update();
 +}
 +
-+/* Single-key press/hold decoder for menus, knock, and word picker. */
-+enum key_ev_type {
-+    KEY_NONE = 0,
-+    KEY_TAP_U,
-+    KEY_TAP_D,
-+    KEY_TAP_L,
-+    KEY_TAP_R,
-+    KEY_TAP_C,
-+    KEY_HOLD_C,
-+    KEY_HOLD_L,
-+    KEY_HOLD_D,
-+    KEY_HOLD_U
++/* ------------------------------------------------------------------ */
++/* Interrupt-backed Rockbox button queue reader                        */
++/*                                                                     */
++/* Never drops rapid-fire taps during LCD updates, supports smooth     */
++/* auto-repeat Backspace on Hold L, and never blocks on release before */
++/* flipping screens on Hold C (stale repeats from the prior screen are */
++/* ignored automatically because active == 0 until a fresh press).     */
++
++enum ui_key_ev {
++    UI_NONE = 0,
++    UI_TAP_U,
++    UI_TAP_D,
++    UI_TAP_L,
++    UI_TAP_R,
++    UI_TAP_C,
++    UI_HOLD_C,
++    UI_HOLD_L,   /* auto-repeats smoothly while L is held! */
++    UI_HOLD_D,
++    UI_HOLD_U,
++    UI_PROGRESS  /* hold bar percentage advanced */
 +};
 +
-+struct key_reader {
-+    uint8_t active;
-+    uint32_t hold_ticks;
++#define HOLD_REPEATS_TRIGGER 3u /* ~300ms + 2*150ms = ~600ms */
++
++struct btnq_reader {
++    int active;        /* base BUTTON_* from a fresh press on THIS screen */
++    uint8_t repeats;
 +    bool hold_fired;
 +};
 +
-+static enum key_ev_type key_reader_step(struct key_reader *kr, uint8_t cur,
-+                                        uint32_t dt)
++static void btnq_init(struct btnq_reader *br)
 +{
-+    if (cur == 0u) {
-+        enum key_ev_type ev = KEY_NONE;
-+        if (kr->active != 0u && !kr->hold_fired) {
-+            if (kr->active == LUKS2_BTN_UP)          ev = KEY_TAP_U;
-+            else if (kr->active == LUKS2_BTN_DOWN)   ev = KEY_TAP_D;
-+            else if (kr->active == LUKS2_BTN_LEFT)   ev = KEY_TAP_L;
-+            else if (kr->active == LUKS2_BTN_RIGHT)  ev = KEY_TAP_R;
-+            else if (kr->active == LUKS2_BTN_CENTER) ev = KEY_TAP_C;
-+        }
-+        kr->active = 0u;
-+        kr->hold_ticks = 0u;
-+        kr->hold_fired = false;
-+        return ev;
-+    }
-+
-+    if (kr->hold_fired)
-+        return KEY_NONE;
-+
-+    if (kr->active == 0u) {
-+        kr->active = cur;
-+        kr->hold_ticks = dt;
-+        return KEY_NONE;
-+    }
-+
-+    if (cur != kr->active) {
-+        /* Keep first single key; ignore multi-key overlap */
-+        return KEY_NONE;
-+    }
-+
-+    kr->hold_ticks += dt;
-+    if (kr->active == LUKS2_BTN_CENTER && kr->hold_ticks >= 70u) {
-+        kr->hold_fired = true;
-+        return KEY_HOLD_C;
-+    }
-+    if (kr->active == LUKS2_BTN_LEFT && kr->hold_ticks >= 60u) {
-+        kr->hold_fired = true;
-+        return KEY_HOLD_L;
-+    }
-+    if (kr->active == LUKS2_BTN_DOWN && kr->hold_ticks >= 100u) {
-+        kr->hold_fired = true;
-+        return KEY_HOLD_D;
-+    }
-+    if (kr->active == LUKS2_BTN_UP && kr->hold_ticks >= 100u) {
-+        kr->hold_fired = true;
-+        return KEY_HOLD_U;
-+    }
-+    return KEY_NONE;
++    memset(br, 0, sizeof(*br));
++    button_clear_queue();
 +}
 +
-+static uint32_t key_reader_hold_pct(const struct key_reader *kr, const char **lbl)
++static enum ui_key_ev btnq_feed(struct btnq_reader *br, long raw,
++                                struct entropy_pool *ep)
++{
++    if (raw == BUTTON_NONE || (raw & SYS_EVENT))
++        return UI_NONE;
++
++    entropy_add_event(ep, raw);
++
++    int base = (int)(raw & ~(BUTTON_REL | BUTTON_REPEAT));
++    bool is_rel = (raw & BUTTON_REL) != 0;
++    bool is_rep = (raw & BUTTON_REPEAT) != 0;
++
++    if (!is_rel && !is_rep) {
++        /* Fresh key press on this screen */
++        if (base == BUTTON_UP || base == BUTTON_DOWN ||
++            base == BUTTON_LEFT || base == BUTTON_RIGHT ||
++            base == BUTTON_SELECT) {
++            br->active = base;
++            br->repeats = 0u;
++            br->hold_fired = false;
++        }
++        return UI_NONE;
++    }
++
++    /* Ignore stale repeats/releases carried over from a previous screen */
++    if (br->active == 0 || base != br->active) {
++        if (is_rel && base == br->active) {
++            br->active = 0;
++            br->repeats = 0u;
++            br->hold_fired = false;
++        }
++        return UI_NONE;
++    }
++
++    if (is_rep && !is_rel) {
++        if (br->hold_fired)
++            return UI_NONE;
++        if (br->repeats < 255u)
++            br->repeats++;
++
++        if (base == BUTTON_LEFT) {
++            /* Smooth auto-repeat backspace with no loading bar! */
++            return UI_HOLD_L;
++        }
++        if (br->repeats >= HOLD_REPEATS_TRIGGER) {
++            br->hold_fired = true;
++            if (base == BUTTON_SELECT) return UI_HOLD_C;
++            if (base == BUTTON_DOWN)   return UI_HOLD_D;
++            if (base == BUTTON_UP)     return UI_HOLD_U;
++            return UI_NONE;
++        }
++        if (base == BUTTON_SELECT || base == BUTTON_DOWN || base == BUTTON_UP)
++            return UI_PROGRESS;
++        return UI_NONE;
++    }
++
++    if (is_rel) {
++        enum ui_key_ev tap = UI_NONE;
++        if (br->repeats == 0u && !br->hold_fired) {
++            if (base == BUTTON_UP)          tap = UI_TAP_U;
++            else if (base == BUTTON_DOWN)   tap = UI_TAP_D;
++            else if (base == BUTTON_LEFT)   tap = UI_TAP_L;
++            else if (base == BUTTON_RIGHT)  tap = UI_TAP_R;
++            else if (base == BUTTON_SELECT) tap = UI_TAP_C;
++        }
++        br->active = 0;
++        br->repeats = 0u;
++        br->hold_fired = false;
++        return tap != UI_NONE ? tap : UI_PROGRESS;
++    }
++
++    return UI_NONE;
++}
++
++static uint32_t btnq_hold_pct(const struct btnq_reader *br, const char **lbl)
 +{
 +    *lbl = "";
-+    if (!kr->active || kr->hold_fired || kr->hold_ticks < 20u)
++    if (br->active == 0 || br->repeats == 0u || br->active == BUTTON_LEFT)
 +        return 0u;
-+    uint32_t thr = 0u;
-+    if (kr->active == LUKS2_BTN_CENTER)      { thr = 70u;  *lbl = "Submit..."; }
-+    else if (kr->active == LUKS2_BTN_LEFT)   { thr = 60u;  *lbl = "Back..."; }
-+    else if (kr->active == LUKS2_BTN_DOWN)   { thr = 100u; *lbl = "Clear..."; }
-+    else if (kr->active == LUKS2_BTN_UP)     { thr = 100u; *lbl = "USB / Alt..."; }
++    if (br->active == BUTTON_SELECT)    *lbl = "Submit...";
++    else if (br->active == BUTTON_DOWN) *lbl = "Clear...";
++    else if (br->active == BUTTON_UP)   *lbl = "USB / Alt...";
 +    else return 0u;
-+    uint32_t pct = (kr->hold_ticks * 100u) / thr;
-+    return pct > 100u ? 100u : pct;
-+}
 +
-+static uint8_t btn_mask_to_knock_code(uint8_t m)
-+{
-+    if (m == LUKS2_BTN_UP)     return 'U';
-+    if (m == LUKS2_BTN_DOWN)   return 'D';
-+    if (m == LUKS2_BTN_LEFT)   return 'L';
-+    if (m == LUKS2_BTN_RIGHT)  return 'R';
-+    if (m == LUKS2_BTN_CENTER) return 'C';
-+    return 0u;
++    uint32_t pct = ((uint32_t)br->repeats * 100u) / HOLD_REPEATS_TRIGGER;
++    return pct > 100u ? 100u : pct;
 +}
 +
 +/* ------------------------------------------------------------------ */
 +/* Stealth Decoy Screen + Silent Knock Gate                            */
++
++static uint8_t btn_base_to_knock(int base)
++{
++    if (base == BUTTON_UP)     return 'U';
++    if (base == BUTTON_DOWN)   return 'D';
++    if (base == BUTTON_LEFT)   return 'L';
++    if (base == BUTTON_RIGHT)  return 'R';
++    if (base == BUTTON_SELECT) return 'C';
++    return 0u;
++}
 +
 +static void wait_for_knock_decoy(const struct luks2_knock_config *knock)
 +{
 +    if (!knock || !knock->present || knock->decoy == LUKS2_DECOY_NONE)
 +        return;
 +
-+    wait_all_buttons_released();
-+    /* Keep normal 3 s power-off hold active so decoy behaves naturally */
++    button_clear_queue();
 +    button_set_power_hold(true);
 +
 +    switch (knock->decoy) {
@@ -567,7 +583,6 @@ index 00000000..96938061
 +        lcd_update();
 +        break;
 +    case LUKS2_DECOY_LOGO:
-+        /* Boot logo is already on screen from show_logo_boot() */
 +        backlight_on();
 +        break;
 +    case LUKS2_DECOY_BLANK:
@@ -581,38 +596,34 @@ index 00000000..96938061
 +
 +    uint8_t history[LUKS2_KNOCK_MAX_LEN];
 +    size_t hist_len = 0u;
-+    uint8_t prev = 0u;
 +
 +    for (;;) {
-+        /* Handle SYS_POWEROFF if user holds Center for 3 s */
-+        long qev = button_get_w_tmo(1);
-+        if (qev == SYS_POWEROFF)
++        long ev = button_get(true);
++        if (ev == SYS_POWEROFF)
 +            sys_poweroff();
++        if (ev & (BUTTON_REL | BUTTON_REPEAT | SYS_EVENT))
++            continue;
 +
-+        uint8_t cur = read_btn_mask();
-+        if (cur != 0u && prev == 0u) {
-+            uint8_t code = btn_mask_to_knock_code(cur);
-+            if (code != 0u) {
-+                if (hist_len < LUKS2_KNOCK_MAX_LEN) {
-+                    history[hist_len++] = code;
-+                } else {
-+                    memmove(history, history + 1u, LUKS2_KNOCK_MAX_LEN - 1u);
-+                    history[LUKS2_KNOCK_MAX_LEN - 1u] = code;
-+                }
-+                if (luks2_knock_verify_tail(knock, history, hist_len)) {
-+                    luks2_memzero(history, sizeof(history));
-+                    backlight_on();
-+                    wait_all_buttons_released();
-+                    return;
-+                }
++        uint8_t code = btn_base_to_knock((int)ev);
++        if (code != 0u) {
++            if (hist_len < LUKS2_KNOCK_MAX_LEN) {
++                history[hist_len++] = code;
++            } else {
++                memmove(history, history + 1u, LUKS2_KNOCK_MAX_LEN - 1u);
++                history[LUKS2_KNOCK_MAX_LEN - 1u] = code;
++            }
++            if (luks2_knock_verify_tail(knock, history, hist_len)) {
++                luks2_memzero(history, sizeof(history));
++                backlight_on();
++                button_clear_queue();
++                return;
 +            }
 +        }
-+        prev = cur;
 +    }
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Fuzzy 4-Bucket Trie Word Passphrase Picker                          */
++/* Bit-Parallel Fuzzy 4-Bucket Trie Word Picker + Marquee              */
 +
 +#define MAX_MATCHES_CACHE 24u
 +#define VISIBLE_MATCHES    6u
@@ -635,12 +646,20 @@ index 00000000..96938061
 +    uint16_t chosen[MAX_PASS_WORDS];
 +    size_t n_chosen = 0u;
 +
++    /* Marquee state for chosen words on row 2 */
++    char chosen_line[MAX_PASS_BYTES + 2u];
++    size_t chosen_line_len = 0u;
++    size_t marquee_ofs = 0u;
++    int marquee_dir = 1;
++    long marquee_next_tick = 0;
++
 +    uint8_t prefix[LUKS2_WORD_MAX_LEN + 1u];
 +    size_t plen = 0u;
 +
 +    struct luks2_word_match matches[MAX_MATCHES_CACHE];
 +    size_t n_matches = 0u;
 +    uint16_t exact_cnt = LUKS2_WORDLIST_COUNT;
++    bool search_dirty = false;
 +
 +    bool pick_mode = false;
 +    size_t cursor = 0u;
@@ -649,138 +668,44 @@ index 00000000..96938061
 +    char msg[32];
 +    snprintf(msg, sizeof(msg), "%s", status_msg ? status_msg : "");
 +
-+    struct key_reader kr;
-+    memset(&kr, 0, sizeof(kr));
-+    uint8_t prev_raw = 0xffu;
-+    long prev_tick = current_tick;
-+    uint32_t last_hpct = 0u;
-+    bool need_redraw = true;
-+
-+    wait_all_buttons_released();
++    struct btnq_reader br;
++    btnq_init(&br);
 +    button_set_power_hold(false);
++
++    bool need_redraw = true;
++    chosen_line[0] = '\0';
 +
 +    for (;;) {
 +        backlight_on();
-+        long now_tick = current_tick;
-+        uint32_t dt = (now_tick > prev_tick) ? (uint32_t)(now_tick - prev_tick) : 1u;
-+        prev_tick = now_tick;
 +
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev_raw) {
-+            entropy_add_edge(ep, cur);
-+            prev_raw = cur;
-+            need_redraw = true;
++        /* Recompute hyphenated chosen-words string & marquee anchor */
++        if (search_dirty) {
++            search_dirty = false;
++            n_matches = luks2_words_search(prefix, plen, matches,
++                                           MAX_MATCHES_CACHE, &exact_cnt);
++            cursor = 0u;
 +        }
 +
-+        enum key_ev_type ev = key_reader_step(&kr, cur, dt);
-+        if (ev != KEY_NONE) {
-+            need_redraw = true;
-+            msg[0] = '\0';
-+
-+            if (pick_mode) {
-+                if (ev == KEY_TAP_U) {
-+                    if (cursor > 0u) cursor--;
-+                } else if (ev == KEY_TAP_D) {
-+                    if (cursor + 1u < n_matches) cursor++;
-+                } else if (ev == KEY_TAP_L || ev == KEY_HOLD_L) {
-+                    pick_mode = false;
-+                } else if (ev == KEY_TAP_C) {
-+                    if (cursor < n_matches && n_chosen < MAX_PASS_WORDS) {
-+                        chosen[n_chosen++] = matches[cursor].word_id;
-+                        plen = 0u;
-+                        n_matches = 0u;
-+                        exact_cnt = LUKS2_WORDLIST_COUNT;
-+                        cursor = 0u;
-+                        pick_mode = false;
-+                    }
-+                } else if (ev == KEY_HOLD_C) {
-+                    if (cursor < n_matches && n_chosen < MAX_PASS_WORDS)
-+                        chosen[n_chosen++] = matches[cursor].word_id;
-+                    pick_mode = false;
-+                    goto do_submit;
++        /* Advance marquee smoothly when chosen string exceeds 21 columns */
++        if (reveal_words && chosen_line_len > 21u && current_tick >= marquee_next_tick) {
++            size_t max_ofs = chosen_line_len - 21u;
++            if (marquee_dir > 0) {
++                if (marquee_ofs < max_ofs) {
++                    marquee_ofs++;
++                    marquee_next_tick = current_tick + (marquee_ofs == max_ofs ? 70 : 18);
++                } else {
++                    marquee_dir = -1;
++                    marquee_next_tick = current_tick + 18;
 +                }
 +            } else {
-+                /* Typing mode: U=A-E, R=F-L, D=M-R, L=S-Z */
-+                if (ev == KEY_TAP_U || ev == KEY_TAP_R ||
-+                    ev == KEY_TAP_D || ev == KEY_TAP_L) {
-+                    if (plen < LUKS2_WORD_MAX_LEN) {
-+                        uint8_t b = LUKS2_BUCKET_UP;
-+                        if (ev == KEY_TAP_R)      b = LUKS2_BUCKET_RIGHT;
-+                        else if (ev == KEY_TAP_D) b = LUKS2_BUCKET_DOWN;
-+                        else if (ev == KEY_TAP_L) b = LUKS2_BUCKET_LEFT;
-+                        prefix[plen++] = b;
-+                        n_matches = luks2_words_search(prefix, plen, matches,
-+                                                       MAX_MATCHES_CACHE, &exact_cnt);
-+                        cursor = 0u;
-+                    }
-+                } else if (ev == KEY_TAP_C) {
-+                    if (plen == 0u) {
-+                        snprintf(msg, sizeof(msg), "Tap U/R/D/L or Hold C");
-+                    } else if (exact_cnt == 1u && n_matches >= 1u &&
-+                               n_chosen < MAX_PASS_WORDS) {
-+                        /* Single exact trie match: instant accept! */
-+                        chosen[n_chosen++] = matches[0].word_id;
-+                        plen = 0u;
-+                        n_matches = 0u;
-+                        exact_cnt = LUKS2_WORDLIST_COUNT;
-+                        cursor = 0u;
-+                    } else if (n_matches > 0u) {
-+                        pick_mode = true;
-+                        cursor = 0u;
-+                    } else {
-+                        snprintf(msg, sizeof(msg), "No match (Hold L)");
-+                    }
-+                } else if (ev == KEY_HOLD_L) {
-+                    if (plen > 0u) {
-+                        plen--;
-+                        n_matches = luks2_words_search(prefix, plen, matches,
-+                                                       MAX_MATCHES_CACHE, &exact_cnt);
-+                        cursor = 0u;
-+                    } else if (n_chosen > 0u) {
-+                        n_chosen--;
-+                    }
-+                } else if (ev == KEY_HOLD_D) {
-+                    if (plen > 0u) {
-+                        plen = 0u;
-+                        n_matches = 0u;
-+                        exact_cnt = LUKS2_WORDLIST_COUNT;
-+                        cursor = 0u;
-+                    } else {
-+                        n_chosen = 0u;
-+                    }
-+                } else if (ev == KEY_HOLD_U) {
-+                    if (allow_usb) {
-+                        luks2_memzero(chosen, sizeof(chosen));
-+                        button_set_power_hold(true);
-+                        wait_all_buttons_released();
-+                        return WORD_PROMPT_USB;
-+                    }
-+                    reveal_words = !reveal_words;
-+                } else if (ev == KEY_HOLD_C) {
-+do_submit:
-+                    if (n_chosen == 0u) {
-+                        snprintf(msg, sizeof(msg), "Enter >= 1 word");
-+                    } else {
-+                        int flen = luks2_words_format_hyphen(chosen, n_chosen,
-+                                                             out_pass, MAX_PASS_BYTES);
-+                        luks2_memzero(chosen, sizeof(chosen));
-+                        if (flen > 0) {
-+                            *out_len = (size_t)flen;
-+                            button_set_power_hold(true);
-+                            wait_all_buttons_released();
-+                            return WORD_PROMPT_SUBMIT;
-+                        }
-+                        snprintf(msg, sizeof(msg), "Passphrase too long");
-+                    }
++                if (marquee_ofs > 0u) {
++                    marquee_ofs--;
++                    marquee_next_tick = current_tick + (marquee_ofs == 0u ? 70 : 18);
++                } else {
++                    marquee_dir = 1;
++                    marquee_next_tick = current_tick + 18;
 +                }
 +            }
-+        }
-+
-+        const char *hlbl = "";
-+        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        uint32_t hpct_q = (hpct / 10u) * 10u;
-+        if (hpct_q != last_hpct) {
-+            last_hpct = hpct_q;
 +            need_redraw = true;
 +        }
 +
@@ -798,22 +723,24 @@ index 00000000..96938061
 +            }
 +            draw_header_bar(true, hdr);
 +
-+            /* Show last accepted word(s) */
++            /* Row 2: smooth marquee of ALL chosen words so far */
 +            if (n_chosen > 0u) {
 +                if (reveal_words) {
-+                    const char *lw = luks2_word_get(chosen[n_chosen - 1u]);
-+                    if (n_chosen > 1u)
-+                        lcd_putsf(0, 2, "...-%s-", lw);
-+                    else
-+                        lcd_putsf(0, 2, "%s-", lw);
++                    char slice[22];
++                    size_t avail = (chosen_line_len > marquee_ofs)
++                                   ? (chosen_line_len - marquee_ofs) : 0u;
++                    if (avail > 21u) avail = 21u;
++                    memcpy(slice, chosen_line + marquee_ofs, avail);
++                    slice[avail] = '\0';
++                    lcd_puts(0, 2, slice);
 +                } else {
 +                    lcd_putsf(0, 2, "Words entered: %u", (unsigned)n_chosen);
 +                }
 +            } else {
-+                lcd_puts(0, 2, "Type word (fuzzy):");
++                lcd_puts(0, 2, "T9: 1 tap per letter!");
 +            }
 +
-+            /* Current bucket prefix */
++            /* Row 4: current tapped buckets */
 +            char pbuf[22];
 +            size_t po = 0u;
 +            for (size_t i = 0; i < plen && po + 2u < sizeof(pbuf); i++) {
@@ -829,7 +756,7 @@ index 00000000..96938061
 +                lcd_puts(0, 4, "U:AE R:FL D:MR L:SZ");
 +            }
 +
-+            /* Candidate list (6 rows: rows 6..11) */
++            /* Rows 6..11: 6 live candidate rows or inline T9 guide */
 +            if (n_matches > 0u) {
 +                size_t win_start = 0u;
 +                if (cursor >= VISIBLE_MATCHES)
@@ -847,40 +774,191 @@ index 00000000..96938061
 +            } else if (msg[0] != '\0') {
 +                lcd_puts(0, 7, msg);
 +            } else {
-+                lcd_puts(0, 6, "Tap letters of word:");
-+                lcd_puts(0, 7, " U: A B C D E");
-+                lcd_puts(0, 8, " R: F G H I J K L");
-+                lcd_puts(0, 9, " D: M N O P Q R");
-+                lcd_puts(0, 10, " L: S T U V W X Y Z");
++                lcd_puts(0, 6, " U: A B C D E");
++                lcd_puts(0, 7, " R: F G H I J K L");
++                lcd_puts(0, 8, " D: M N O P Q R");
++                lcd_puts(0, 9, " L: S T U V W X Y Z");
++                lcd_puts(0, 11, "ex: week = L U U R");
 +            }
 +
 +            lcd_hline(0, 127, 114);
 +
-+            /* Hold progress or footer hints (rows 15..18) */
++            const char *hlbl = "";
++            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
 +            if (hpct > 0u) {
 +                lcd_puts(0, 15, hlbl);
 +                draw_progress_bar(132, hpct);
 +            } else if (pick_mode) {
-+                lcd_puts(0, 15, "PICK MODE:");
-+                lcd_puts(0, 16, "U/D:Move  C:Accept");
++                lcd_putsf(0, 15, "PICK (%u/%u):",
++                          (unsigned)(cursor + 1u), (unsigned)n_matches);
++                lcd_puts(0, 16, "U/D:Scroll C:Accept");
 +                lcd_puts(0, 17, "L:Back to typing");
-+                lcd_puts(0, 18, "~ = fuzzy typo match");
++                lcd_puts(0, 18, "~ = fuzzy match");
 +            } else {
 +                if (msg[0] != '\0' && n_matches > 0u)
 +                    lcd_puts(0, 15, msg);
 +                else if (exact_cnt == 1u && plen > 0u)
-+                    lcd_puts(0, 15, "C:Accept Hold C:Go");
++                    lcd_puts(0, 15, "C:Accept  Hold C:Go");
 +                else
-+                    lcd_puts(0, 15, "C:Pick   Hold C:Go");
-+                lcd_puts(0, 16, "Hold L:Back  D:Clear");
-+                lcd_puts(0, 17, allow_usb ? "Hold U:USB Raw Mode"
-+                                          : "Hold U:Show/Hide");
++                    lcd_puts(0, 15, "C:Scroll  Hold C:Go");
++                lcd_puts(0, 16, "Hold L:Back D:Clear");
++                lcd_puts(0, 17, allow_usb ? "~=fuzzy Hold U:USB"
++                                          : "~=fuzzy Hold U:Mask");
 +                lcd_puts(0, 18, "U:AE R:FL D:MR L:SZ");
 +            }
 +            lcd_update();
 +        }
 +
-+        sleep(1);
++        /* Wait for next button event (or wake every 50 ms for marquee), then
++         * drain ALL queued events before redrawing -> zero dropped rapid taps! */
++        long raw = button_get_w_tmo(5);
++        while (raw != BUTTON_NONE) {
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev != UI_NONE) {
++                need_redraw = true;
++                if (ev != UI_PROGRESS)
++                    msg[0] = '\0';
++
++                if (pick_mode) {
++                    if (ev == UI_TAP_U || ev == UI_HOLD_U) {
++                        if (cursor > 0u) cursor--;
++                    } else if (ev == UI_TAP_D || ev == UI_HOLD_D) {
++                        if (cursor + 1u < n_matches) cursor++;
++                    } else if (ev == UI_TAP_L || ev == UI_HOLD_L) {
++                        pick_mode = false;
++                    } else if (ev == UI_TAP_C) {
++                        if (cursor < n_matches && n_chosen < MAX_PASS_WORDS) {
++                            chosen[n_chosen++] = matches[cursor].word_id;
++                            int fl = luks2_words_format_hyphen(chosen, n_chosen,
++                                                               chosen_line, sizeof(chosen_line) - 1u);
++                            if (fl > 0) {
++                                chosen_line[fl] = '-';
++                                chosen_line[fl + 1] = '\0';
++                                chosen_line_len = (size_t)fl + 1u;
++                            }
++                            marquee_ofs = (chosen_line_len > 21u) ? (chosen_line_len - 21u) : 0u;
++                            marquee_dir = -1;
++                            marquee_next_tick = current_tick + 70;
++                            plen = 0u;
++                            n_matches = 0u;
++                            exact_cnt = LUKS2_WORDLIST_COUNT;
++                            cursor = 0u;
++                            pick_mode = false;
++                        }
++                    } else if (ev == UI_HOLD_C) {
++                        if (cursor < n_matches && n_chosen < MAX_PASS_WORDS)
++                            chosen[n_chosen++] = matches[cursor].word_id;
++                        pick_mode = false;
++                        goto do_submit;
++                    }
++                } else {
++                    if (ev == UI_TAP_U || ev == UI_TAP_R ||
++                        ev == UI_TAP_D || ev == UI_TAP_L) {
++                        if (plen < LUKS2_WORD_MAX_LEN) {
++                            uint8_t b = LUKS2_BUCKET_UP;
++                            if (ev == UI_TAP_R)      b = LUKS2_BUCKET_RIGHT;
++                            else if (ev == UI_TAP_D) b = LUKS2_BUCKET_DOWN;
++                            else if (ev == UI_TAP_L) b = LUKS2_BUCKET_LEFT;
++                            prefix[plen++] = b;
++                            search_dirty = true;
++                        }
++                    } else if (ev == UI_TAP_C) {
++                        if (search_dirty) {
++                            search_dirty = false;
++                            n_matches = luks2_words_search(prefix, plen, matches,
++                                                           MAX_MATCHES_CACHE, &exact_cnt);
++                            cursor = 0u;
++                        }
++                        if (plen == 0u) {
++                            snprintf(msg, sizeof(msg), "Tap U/R/D/L or Hold C");
++                        } else if (exact_cnt == 1u && n_matches >= 1u &&
++                                   n_chosen < MAX_PASS_WORDS) {
++                            chosen[n_chosen++] = matches[0].word_id;
++                            int fl = luks2_words_format_hyphen(chosen, n_chosen,
++                                                               chosen_line, sizeof(chosen_line) - 1u);
++                            if (fl > 0) {
++                                chosen_line[fl] = '-';
++                                chosen_line[fl + 1] = '\0';
++                                chosen_line_len = (size_t)fl + 1u;
++                            }
++                            marquee_ofs = (chosen_line_len > 21u) ? (chosen_line_len - 21u) : 0u;
++                            marquee_dir = -1;
++                            marquee_next_tick = current_tick + 70;
++                            plen = 0u;
++                            n_matches = 0u;
++                            exact_cnt = LUKS2_WORDLIST_COUNT;
++                            cursor = 0u;
++                        } else if (n_matches > 0u) {
++                            pick_mode = true;
++                            cursor = 0u;
++                        } else {
++                            snprintf(msg, sizeof(msg), "No match (Hold L)");
++                        }
++                    } else if (ev == UI_HOLD_L) {
++                        /* Auto-repeat backspace! */
++                        if (plen > 0u) {
++                            plen--;
++                            search_dirty = true;
++                        } else if (n_chosen > 0u) {
++                            n_chosen--;
++                            if (n_chosen > 0u) {
++                                int fl = luks2_words_format_hyphen(chosen, n_chosen,
++                                                                   chosen_line, sizeof(chosen_line) - 1u);
++                                if (fl > 0) {
++                                    chosen_line[fl] = '-';
++                                    chosen_line[fl + 1] = '\0';
++                                    chosen_line_len = (size_t)fl + 1u;
++                                }
++                            } else {
++                                chosen_line[0] = '\0';
++                                chosen_line_len = 0u;
++                            }
++                            marquee_ofs = (chosen_line_len > 21u) ? (chosen_line_len - 21u) : 0u;
++                            marquee_dir = -1;
++                            marquee_next_tick = current_tick + 70;
++                        }
++                    } else if (ev == UI_HOLD_D) {
++                        if (plen > 0u) {
++                            plen = 0u;
++                            n_matches = 0u;
++                            exact_cnt = LUKS2_WORDLIST_COUNT;
++                            cursor = 0u;
++                            search_dirty = false;
++                        } else {
++                            n_chosen = 0u;
++                            chosen_line[0] = '\0';
++                            chosen_line_len = 0u;
++                            marquee_ofs = 0u;
++                        }
++                    } else if (ev == UI_HOLD_U) {
++                        if (allow_usb) {
++                            luks2_memzero(chosen, sizeof(chosen));
++                            luks2_memzero(chosen_line, sizeof(chosen_line));
++                            button_set_power_hold(true);
++                            return WORD_PROMPT_USB;
++                        }
++                        reveal_words = !reveal_words;
++                    } else if (ev == UI_HOLD_C) {
++do_submit:
++                        if (n_chosen == 0u) {
++                            snprintf(msg, sizeof(msg), "Enter >= 1 word");
++                        } else {
++                            int flen = luks2_words_format_hyphen(chosen, n_chosen,
++                                                                 out_pass, MAX_PASS_BYTES);
++                            luks2_memzero(chosen, sizeof(chosen));
++                            luks2_memzero(chosen_line, sizeof(chosen_line));
++                            if (flen > 0) {
++                                *out_len = (size_t)flen;
++                                button_set_power_hold(true);
++                                return WORD_PROMPT_SUBMIT;
++                            }
++                            snprintf(msg, sizeof(msg), "Passphrase too long");
++                        }
++                    }
++                }
++            }
++            raw = button_get(false);
++        }
 +    }
 +}
 +
@@ -889,54 +967,17 @@ index 00000000..96938061
 +
 +static bool confirm_encrypt_empty_sd(struct entropy_pool *ep)
 +{
-+    wait_all_buttons_released();
++    struct btnq_reader br;
++    btnq_init(&br);
 +    button_set_power_hold(false);
-+
-+    uint32_t hold_ticks = 0u;
-+    uint32_t last_pct = 999u;
-+    uint8_t prev = 0xffu;
-+    long prev_tick = current_tick;
-+    uint32_t last_hpct = 0u;
 +    bool redraw = true;
 +
 +    for (;;) {
 +        backlight_on();
-+        long now = current_tick;
-+        uint32_t dt = (now > prev_tick) ? (uint32_t)(now - prev_tick) : 1u;
-+        prev_tick = now;
-+
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev) {
-+            entropy_add_edge(ep, cur);
-+            prev = cur;
-+            redraw = true;
-+        }
-+        if (cur == LUKS2_BTN_LEFT) {
-+            button_set_power_hold(true);
-+            wait_all_buttons_released();
-+            return false;
-+        }
-+        if (cur == LUKS2_BTN_CENTER) {
-+            hold_ticks += dt;
-+            if (hold_ticks >= 60u) {
-+                button_set_power_hold(true);
-+                wait_all_buttons_released();
-+                return true;
-+            }
-+        } else {
-+            hold_ticks = 0u;
-+        }
-+
-+        uint32_t pct = (hold_ticks >= 10u) ? ((hold_ticks * 100u) / 60u) : 0u;
-+        if (pct > 100u) pct = 100u;
-+        uint32_t pct_q = (pct / 10u) * 10u;
-+        if (pct_q != last_pct) {
-+            last_pct = pct_q;
-+            redraw = true;
-+        }
-+
 +        if (redraw) {
 +            redraw = false;
++            const char *hlbl = "";
++            uint32_t pct = btnq_hold_pct(&br, &hlbl);
 +            lcd_clear_display();
 +            draw_header_bar(true, "EMPTY FAT32 SD");
 +            lcd_puts(0, 3, "Encrypt SD card with");
@@ -950,7 +991,25 @@ index 00000000..96938061
 +            lcd_puts(0, 18, "Press L: Skip (plain)");
 +            lcd_update();
 +        }
-+        sleep(1);
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev == UI_TAP_L) {
++                button_set_power_hold(true);
++                return false;
++            }
++            if (ev == UI_HOLD_C) {
++                /* Flash 100% bar and immediately transition (no release wait!) */
++                draw_progress_bar(82, 100u);
++                lcd_update();
++                button_set_power_hold(true);
++                return true;
++            }
++            if (ev == UI_PROGRESS)
++                redraw = true;
++            raw = button_get(false);
++        }
 +    }
 +}
 +
@@ -970,36 +1029,13 @@ index 00000000..96938061
 +    };
 +
 +    int sel = 0;
-+    struct key_reader kr;
-+    memset(&kr, 0, sizeof(kr));
-+    uint8_t prev = 0xffu;
-+    long prev_tick = current_tick;
-+    uint32_t last_hpct = 0u;
-+    bool redraw = true;
-+
-+    wait_all_buttons_released();
++    struct btnq_reader br;
++    btnq_init(&br);
 +    button_set_power_hold(false);
++    bool redraw = true;
 +
 +    for (;;) {
 +        backlight_on();
-+        long now = current_tick;
-+        uint32_t dt = (now > prev_tick) ? (uint32_t)(now - prev_tick) : 1u;
-+        prev_tick = now;
-+
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev) {
-+            entropy_add_edge(ep, cur);
-+            prev = cur;
-+        }
-+        enum key_ev_type ev = key_reader_step(&kr, cur, dt);
-+        if (ev == KEY_TAP_U && sel > 0)      { sel--; redraw = true; }
-+        else if (ev == KEY_TAP_D && sel < 3) { sel++; redraw = true; }
-+        else if (ev == KEY_TAP_C || ev == KEY_HOLD_C) {
-+            button_set_power_hold(true);
-+            wait_all_buttons_released();
-+            return modes[sel];
-+        }
-+
 +        if (redraw) {
 +            redraw = false;
 +            lcd_clear_display();
@@ -1011,7 +1047,18 @@ index 00000000..96938061
 +            lcd_puts(0, 17, "U/D: Choose  C: OK");
 +            lcd_update();
 +        }
-+        sleep(1);
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev == UI_TAP_U && sel > 0)      { sel--; redraw = true; }
++            else if (ev == UI_TAP_D && sel < 3) { sel++; redraw = true; }
++            else if (ev == UI_TAP_C || ev == UI_HOLD_C) {
++                button_set_power_hold(true);
++                return modes[sel];
++            }
++            raw = button_get(false);
++        }
 +    }
 +}
 +
@@ -1020,68 +1067,18 @@ index 00000000..96938061
 +                              uint8_t *out_len)
 +{
 +    uint8_t len = 0u;
-+    struct key_reader kr;
-+    memset(&kr, 0, sizeof(kr));
-+    uint8_t prev = 0xffu;
-+    long prev_tick = current_tick;
-+    uint32_t last_hpct = 0u;
++    struct btnq_reader br;
++    btnq_init(&br);
++    button_set_power_hold(false);
 +    bool redraw = true;
 +    char msg[24] = "";
 +
-+    wait_all_buttons_released();
-+    button_set_power_hold(false);
-+
 +    for (;;) {
 +        backlight_on();
-+        long now = current_tick;
-+        uint32_t dt = (now > prev_tick) ? (uint32_t)(now - prev_tick) : 1u;
-+        prev_tick = now;
-+
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev) {
-+            entropy_add_edge(ep, cur);
-+            prev = cur;
-+            redraw = true;
-+        }
-+        enum key_ev_type ev = key_reader_step(&kr, cur, dt);
-+        if (ev != KEY_NONE) {
-+            redraw = true;
-+            msg[0] = '\0';
-+            uint8_t code = 0u;
-+            if (ev == KEY_TAP_U)      code = 'U';
-+            else if (ev == KEY_TAP_D) code = 'D';
-+            else if (ev == KEY_TAP_L) code = 'L';
-+            else if (ev == KEY_TAP_R) code = 'R';
-+            else if (ev == KEY_TAP_C) code = 'C';
-+            else if (ev == KEY_HOLD_L) {
-+                if (len > 0u) len--;
-+            } else if (ev == KEY_HOLD_D) {
-+                len = 0u;
-+            } else if (ev == KEY_HOLD_C) {
-+                if (len < LUKS2_KNOCK_MIN_LEN) {
-+                    snprintf(msg, sizeof(msg), "Min %u taps!",
-+                             (unsigned)LUKS2_KNOCK_MIN_LEN);
-+                } else {
-+                    *out_len = len;
-+                    button_set_power_hold(true);
-+                    wait_all_buttons_released();
-+                    return;
-+                }
-+            }
-+            if (code != 0u && len < LUKS2_KNOCK_MAX_LEN)
-+                out_seq[len++] = code;
-+        }
-+
-+        const char *hlbl = "";
-+        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        uint32_t hpct_q = (hpct / 10u) * 10u;
-+        if (hpct_q != last_hpct) {
-+            last_hpct = hpct_q;
-+            redraw = true;
-+        }
-+
 +        if (redraw) {
 +            redraw = false;
++            const char *hlbl = "";
++            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
 +            lcd_clear_display();
 +            draw_header_bar(false, title);
 +            lcd_puts(0, 3, "Tap 4-12 keys (U/D/L/");
@@ -1109,7 +1106,39 @@ index 00000000..96938061
 +            }
 +            lcd_update();
 +        }
-+        sleep(1);
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev != UI_NONE) {
++                redraw = true;
++                if (ev != UI_PROGRESS)
++                    msg[0] = '\0';
++                uint8_t code = 0u;
++                if (ev == UI_TAP_U)      code = 'U';
++                else if (ev == UI_TAP_D) code = 'D';
++                else if (ev == UI_TAP_L) code = 'L';
++                else if (ev == UI_TAP_R) code = 'R';
++                else if (ev == UI_TAP_C) code = 'C';
++                else if (ev == UI_HOLD_L) {
++                    if (len > 0u) len--;
++                } else if (ev == UI_HOLD_D) {
++                    len = 0u;
++                } else if (ev == UI_HOLD_C) {
++                    if (len < LUKS2_KNOCK_MIN_LEN) {
++                        snprintf(msg, sizeof(msg), "Min %u taps!",
++                                 (unsigned)LUKS2_KNOCK_MIN_LEN);
++                    } else {
++                        *out_len = len;
++                        button_set_power_hold(true);
++                        return;
++                    }
++                }
++                if (code != 0u && len < LUKS2_KNOCK_MAX_LEN)
++                    out_seq[len++] = code;
++            }
++            raw = button_get(false);
++        }
 +    }
 +}
 +
@@ -1129,8 +1158,9 @@ index 00000000..96938061
 +        if (l1 == l2 && luks2_ct_eq(k1, k2, l1))
 +            break;
 +        lcd_clear_display();
-+        lcd_puts(0, 4, "Knocks did not match");
-+        lcd_puts(0, 6, "Try again...");
++        draw_header_bar(false, "KNOCK MISMATCH");
++        lcd_puts(0, 5, "Knocks did not match");
++        lcd_puts(0, 7, "Try again...");
 +        lcd_update();
 +        sleep(HZ * 2);
 +    }
@@ -1150,16 +1180,11 @@ index 00000000..96938061
 +
 +static void collect_extra_entropy(struct entropy_pool *ep, uint32_t min_edges)
 +{
-+    uint8_t prev = read_btn_mask();
 +    uint32_t last_edges = UINT32_MAX;
++    button_clear_queue();
 +    button_set_power_hold(false);
 +    while (ep->edges < min_edges) {
 +        backlight_on();
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev) {
-+            entropy_add_edge(ep, cur);
-+            prev = cur;
-+        }
 +        if (ep->edges != last_edges) {
 +            last_edges = ep->edges;
 +            lcd_clear_display();
@@ -1172,10 +1197,14 @@ index 00000000..96938061
 +                      (unsigned)ep->edges, (unsigned)min_edges);
 +            lcd_update();
 +        }
-+        sleep(1);
++        long ev = button_get_w_tmo(10);
++        while (ev != BUTTON_NONE) {
++            if (!(ev & SYS_EVENT))
++                entropy_add_event(ep, ev);
++            ev = button_get(false);
++        }
 +    }
 +    button_set_power_hold(true);
-+    wait_all_buttons_released();
 +}
 +
 +static void generate_shuffle_passphrase(struct entropy_pool *ep,
@@ -1189,68 +1218,23 @@ index 00000000..96938061
 +    entropy_snapshot(ep, snap);
 +    luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
 +
-+    struct key_reader kr;
-+    memset(&kr, 0, sizeof(kr));
-+    uint8_t prev = 0xffu;
-+    long prev_tick = current_tick;
-+    uint32_t last_hpct = 0u;
-+    bool redraw = true;
-+
-+    wait_all_buttons_released();
++    struct btnq_reader br;
++    btnq_init(&br);
 +    button_set_power_hold(false);
++    bool redraw = true;
 +
 +    for (;;) {
 +        backlight_on();
-+        long now = current_tick;
-+        uint32_t dt = (now > prev_tick) ? (uint32_t)(now - prev_tick) : 1u;
-+        prev_tick = now;
-+
-+        uint8_t cur = read_btn_mask();
-+        if (cur != prev) {
-+            entropy_add_edge(ep, cur);
-+            prev = cur;
-+            redraw = true;
-+        }
-+
-+        enum key_ev_type ev = key_reader_step(&kr, cur, dt);
-+        if (ev == KEY_TAP_R || ev == KEY_TAP_L || ev == KEY_TAP_C) {
-+            /* Tap to shuffle fresh unbiased words from hardware entropy */
-+            entropy_snapshot(ep, snap);
-+            luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
-+            redraw = true;
-+        } else if (ev == KEY_TAP_U || ev == KEY_TAP_D) {
-+            /* Cycle 7 (77b) -> 8 (88b) -> 6 (66b) */
-+            if (wcnt == 7u)      wcnt = 8u;
-+            else if (wcnt == 8u) wcnt = 6u;
-+            else                 wcnt = 7u;
-+            entropy_snapshot(ep, snap);
-+            luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
-+            redraw = true;
-+        } else if (ev == KEY_HOLD_C) {
-+            luks2_memzero(snap, sizeof(snap));
-+            *out_word_count = wcnt;
-+            button_set_power_hold(true);
-+            wait_all_buttons_released();
-+            return;
-+        }
-+
-+        const char *hlbl = "";
-+        uint32_t hpct = key_reader_hold_pct(&kr, &hlbl);
-+        uint32_t hpct_q = (hpct / 10u) * 10u;
-+        if (hpct_q != last_hpct) {
-+            last_hpct = hpct_q;
-+            redraw = true;
-+        }
-+
 +        if (redraw) {
 +            redraw = false;
++            const char *hlbl = "";
++            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
 +            lcd_clear_display();
 +            char hdr[22];
 +            snprintf(hdr, sizeof(hdr), "WORDS: %u (%u bits)",
 +                     (unsigned)wcnt, (unsigned)(wcnt * 11u));
 +            draw_header_bar(false, hdr);
 +
-+            /* Display in 2 clean columns (4 rows -> up to 8 words) */
 +            for (size_t i = 0; i < 4u; i++) {
 +                const char *left_w = (i < wcnt) ? luks2_word_get(out_ids[i]) : "";
 +                const char *right_w = (i + 4u < wcnt) ? luks2_word_get(out_ids[i + 4u]) : "";
@@ -1275,7 +1259,33 @@ index 00000000..96938061
 +            }
 +            lcd_update();
 +        }
-+        sleep(1);
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev == UI_TAP_R || ev == UI_TAP_L || ev == UI_TAP_C) {
++                entropy_snapshot(ep, snap);
++                luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
++                redraw = true;
++            } else if (ev == UI_TAP_U || ev == UI_TAP_D) {
++                if (wcnt == 7u)      wcnt = 8u;
++                else if (wcnt == 8u) wcnt = 6u;
++                else                 wcnt = 7u;
++                entropy_snapshot(ep, snap);
++                luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
++                redraw = true;
++            } else if (ev == UI_HOLD_C) {
++                draw_progress_bar(132, 100u);
++                lcd_update();
++                luks2_memzero(snap, sizeof(snap));
++                *out_word_count = wcnt;
++                button_set_power_hold(true);
++                return;
++            } else if (ev == UI_PROGRESS) {
++                redraw = true;
++            }
++            raw = button_get(false);
++        }
 +    }
 +}
 +
@@ -1287,15 +1297,12 @@ index 00000000..96938061
 +    if (!confirm_encrypt_empty_sd(&ep))
 +        return;
 +
-+    /* 1. User-configured decoy screen + boot knock */
 +    enum luks2_decoy_mode decoy = choose_decoy_screen(&ep);
 +    struct luks2_knock_config knock;
 +    configure_knock_token(decoy, &ep, &knock);
 +
-+    /* 2. Ensure >= 32 physical button timing edges before word/key generation */
 +    collect_extra_entropy(&ep, 32u);
 +
-+    /* 3. Generate hyphen-separated 7-word (77-bit) passphrase with tap-to-shuffle */
 +    uint16_t gen_ids[LUKS2_MAX_WORD_COUNT];
 +    size_t wcnt = LUKS2_DEFAULT_WORD_COUNT;
 +    char pass_target[MAX_PASS_BYTES];
@@ -1310,7 +1317,6 @@ index 00000000..96938061
 +            continue;
 +        pass_len = (size_t)flen;
 +
-+        /* Verify user can re-enter it with the fuzzy trie word picker */
 +        for (;;) {
 +            luks2_memzero(pass_check, sizeof(pass_check));
 +            prompt_word_passphrase("VERIFY", "Type your words", false,
@@ -1320,19 +1326,21 @@ index 00000000..96938061
 +                goto confirmed;
 +
 +            lcd_clear_display();
-+            lcd_puts(0, 1, "Passphrase mismatch!");
-+            lcd_puts(0, 3, "Your words are:");
++            draw_header_bar(false, "MISMATCH - WORDS:");
 +            for (size_t i = 0; i < wcnt; i++)
-+                lcd_putsf(0, 5 + (int)i, "%u. %s",
++                lcd_putsf(0, 3 + (int)i, "%u. %s",
 +                          (unsigned)(i + 1u), luks2_word_get(gen_ids[i]));
-+            lcd_puts(0, 14, "C: Retry  L: Re-roll");
++            lcd_hline(0, 127, 126);
++            lcd_puts(0, 17, "C: Retry  L: Re-roll");
 +            lcd_update();
-+            wait_all_buttons_released();
++
++            struct btnq_reader br;
++            btnq_init(&br);
 +            for (;;) {
-+                uint8_t b = read_btn_mask();
-+                if (b == LUKS2_BTN_CENTER) { wait_all_buttons_released(); break; }
-+                if (b == LUKS2_BTN_LEFT)   { wait_all_buttons_released(); goto reroll; }
-+                sleep(2);
++                long raw = button_get(true);
++                enum ui_key_ev ev = btnq_feed(&br, raw, &ep);
++                if (ev == UI_TAP_C) break;
++                if (ev == UI_TAP_L) goto reroll;
 +            }
 +        }
 +reroll:
@@ -1405,7 +1413,6 @@ index 00000000..96938061
 +    if (rc == LUKS2_OK) {
 +        draw_header_bar(true, "LUKS2 READY!");
 +        lcd_puts(0, 2, "Linux cryptsetup key:");
-+        /* Word-wrap cleanly on hyphen boundaries (<= 21 cols/line) */
 +        int row = 4;
 +        size_t pos = 0u;
 +        while (pos < pass_len && row < 12) {
@@ -1436,10 +1443,12 @@ index 00000000..96938061
 +    }
 +    lcd_update();
 +
-+    wait_all_buttons_released();
-+    while (read_btn_mask() == 0u)
-+        sleep(2);
-+    wait_all_buttons_released();
++    button_clear_queue();
++    for (;;) {
++        long ev = button_get(true);
++        if ((ev & BUTTON_REL) && !(ev & SYS_EVENT))
++            break;
++    }
 +    luks2_memzero(pass_target, sizeof(pass_target));
 +}
 +
@@ -1465,22 +1474,20 @@ index 00000000..96938061
 +
 +    if (prc != LUKS2_OK) {
 +        lcd_clear_display();
-+        lcd_puts(0, 1, "LUKS2 HEADER ERROR");
++        draw_header_bar(true, "LUKS2 HEADER ERR");
 +        lcd_putsf(0, 3, "Status: %d", prc);
 +        lcd_puts(0, 5, "Use AES-128-XTS 512B");
 +        lcd_puts(0, 6, "Argon2id <=256K p=1");
 +        lcd_puts(0, 9, "Press U for USB Raw");
 +        lcd_update();
++        button_clear_queue();
 +        for (;;) {
-+            if (read_btn_mask() == LUKS2_BTN_UP) {
-+                wait_all_buttons_released();
++            long ev = button_get(true);
++            if (ev == (BUTTON_UP | BUTTON_REL))
 +                return YP3_LUKS_BOOT_USB;
-+            }
-+            sleep(2);
 +        }
 +    }
 +
-+    /* Stealth decoy gate: wait silently for configured boot knock */
 +    if (info.knock.present)
 +        wait_for_knock_decoy(&info.knock);
 +
@@ -4690,14 +4697,14 @@ index 00000000..3c341f4b
 +#endif /* YP3_LUKS2_FORMAT_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_words.c b/firmware/target/arm/sl6801/yp3/luks2_words.c
 new file mode 100644
-index 00000000..ff01cc58
+index 00000000..6f967906
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_words.c
-@@ -0,0 +1,1232 @@
+@@ -0,0 +1,1585 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
-+ * BIP-39 English wordlist (2048 words, SHA-256 verified) + fuzzy 4-bucket trie
-+ * matcher + unbiased hyphen-separated passphrase generator.
++ * BIP-39 English wordlist (2048 words, SHA-256 verified) + bit-parallel
++ * 4-bucket trie & fuzzy (1-edit substitution/transposition/ins/del) matcher.
 + */
 +#include "luks2_words.h"
 +#include "luks2_crypto.h"
@@ -5701,15 +5708,326 @@ index 00000000..ff01cc58
 +    13073,13080,13084,13090,13096,13102,13107,13112,
 +};
 +
++/* 2-bit packed bucket codes (letter i in bits 2*i..2*i+1) */
++static const uint16_t bip39_code[LUKS2_WORDLIST_COUNT] = {
++    0x2880u,0x3d50u,0x0010u,0x03e0u,0x00e0u,0x0e30u,0x02b0u,0xc2f0u,0x02f0u,0x00f0u,
++    0x0f00u,0xe040u,0x3b80u,0x03c0u,0x0c50u,0x0010u,0x1fe0u,0x09e0u,0x0fa0u,0x0030u,
++    0x0a70u,0x02b0u,0x3cb0u,0x04f0u,0x0380u,0x0000u,0x0c40u,0x3c80u,0x0fd0u,0x0360u,
++    0x0370u,0x0230u,0x0070u,0x04a0u,0x0914u,0x0294u,0x0124u,0x0244u,0x0004u,0x0384u,
++    0x0024u,0x0004u,0x0024u,0x0024u,0x3aa4u,0x0074u,0x0284u,0x02c4u,0x1984u,0x0384u,
++    0x0214u,0x0014u,0x0314u,0x0394u,0x0fa4u,0x00a4u,0x0064u,0x3024u,0x00b4u,0x0234u,
++    0x0f34u,0x2cc8u,0x19c8u,0x01a8u,0x0ee8u,0x00f8u,0x3f48u,0x0a48u,0x3848u,0x0218u,
++    0x0058u,0x0398u,0x0498u,0x0058u,0x0ba8u,0x04e8u,0x21e8u,0x08f8u,0x0a38u,0x0e78u,
++    0x3c78u,0x0038u,0x0388u,0x3668u,0x0828u,0x0068u,0x0ea8u,0x0168u,0x0048u,0x01c8u,
++    0x0008u,0x0088u,0x00d8u,0x0028u,0x0028u,0x02a8u,0x00e8u,0x02e8u,0x0628u,0x0f28u,
++    0x0368u,0x03a8u,0x0038u,0xc138u,0x0f78u,0x1af8u,0x001cu,0x0c2cu,0x373cu,0x033cu,
++    0x0f7cu,0x02fcu,0x027cu,0x0c5cu,0x00acu,0x043cu,0x023cu,0x0f7cu,0x30bcu,0x29ccu,
++    0x034cu,0x0fdcu,0x00ecu,0x0a7cu,0x00bcu,0x0afcu,0x048cu,0x202cu,0x006cu,0x004cu,
++    0x008cu,0x00ccu,0x0accu,0x01dcu,0x08dcu,0x00dcu,0x00c0u,0xa440u,0x0280u,0x0040u,
++    0x0010u,0x0210u,0x3a10u,0x0050u,0x0a20u,0x0220u,0x08a0u,0x0020u,0x0d20u,0x2460u,
++    0x04a0u,0x0030u,0x0070u,0x0c70u,0x01f0u,0x0100u,0x0080u,0x0fc0u,0x0f00u,0x0280u,
++    0x0040u,0x0290u,0x0250u,0x0310u,0x0250u,0x0c50u,0x0390u,0x00d0u,0x0120u,0x3520u,
++    0x00f0u,0x0cb0u,0x08f0u,0x20f0u,0x02b0u,0x04c4u,0x0004u,0x0014u,0x0024u,0x3664u,
++    0x0024u,0x01e4u,0x08f4u,0x0104u,0x0004u,0x0084u,0x3184u,0x03c4u,0x0104u,0x03c4u,
++    0x0094u,0x00a4u,0x2be4u,0x03e4u,0x0034u,0x00b4u,0x01f4u,0x0088u,0x00c8u,0x00c8u,
++    0x0058u,0x0028u,0x0028u,0x03e8u,0x0068u,0x03e8u,0x0828u,0x0668u,0x0ea8u,0x00f8u,
++    0x0af8u,0x00b8u,0x0038u,0x0038u,0x3108u,0x0248u,0x0088u,0x03c8u,0x00c8u,0x0008u,
++    0x0308u,0x0118u,0x0118u,0x0118u,0x0d58u,0x0198u,0x01d8u,0x5828u,0x0868u,0x03a8u,
++    0x02a8u,0x21e8u,0x02e8u,0x01f8u,0x010cu,0x030cu,0x0c4cu,0x245cu,0x005cu,0x001cu,
++    0x005cu,0x0c5cu,0x012cu,0x086cu,0x082cu,0x086cu,0x03ecu,0x003cu,0xf27cu,0x00fcu,
++    0x08fcu,0x023cu,0x00fcu,0x0400u,0x0240u,0x0040u,0x0fc0u,0x0010u,0x0010u,0x0050u,
++    0x0090u,0x0220u,0x00a0u,0x0020u,0x0120u,0x0420u,0x0320u,0x0aa0u,0x00a0u,0x0ce0u,
++    0x0ae0u,0x0420u,0x1360u,0x24e0u,0x0020u,0x0a20u,0x0020u,0x0260u,0x0ca0u,0x03a0u,
++    0x00e0u,0x0030u,0x0070u,0x0a70u,0x01f0u,0x04f0u,0x0030u,0x1930u,0x0130u,0xe930u,
++    0x01f0u,0x0d70u,0x00f0u,0x29f0u,0x0030u,0x1950u,0x0e10u,0x0e20u,0x0fe0u,0x3be0u,
++    0x0420u,0x24e0u,0x0244u,0x0144u,0xa684u,0x0184u,0x0384u,0x2384u,0x0184u,0x00c4u,
++    0x00c4u,0x0204u,0x0104u,0x0304u,0x0044u,0x0e84u,0x03c4u,0x2114u,0x0114u,0x0054u,
++    0x3294u,0x0064u,0x03a4u,0x06a4u,0x0534u,0x01b4u,0x02b4u,0x0214u,0xa8a4u,0x0124u,
++    0x2374u,0x00f4u,0x0174u,0x0244u,0x0084u,0x3584u,0x00c4u,0x00c4u,0x0204u,0x0184u,
++    0x08c4u,0x0114u,0x0e14u,0x0154u,0x0094u,0x0194u,0x0094u,0x0124u,0x0064u,0x00e4u,
++    0x01e4u,0x00e4u,0x02e4u,0x0034u,0x02b4u,0x23f4u,0x04f4u,0x0108u,0x03c8u,0x3e88u,
++    0x0008u,0x0058u,0x0058u,0x0098u,0x3058u,0x0298u,0x0ad8u,0x0928u,0x0028u,0x3a68u,
++    0x0068u,0x0aa8u,0x38a8u,0x3828u,0x3328u,0x2968u,0xf268u,0x30a8u,0x81e8u,0x1ae8u,
++    0x09e8u,0x0068u,0x0068u,0x08a8u,0x00e8u,0x0128u,0x0028u,0x00a8u,0x30a8u,0x00f8u,
++    0x0af8u,0x0138u,0x3bb8u,0x01b8u,0x03b8u,0x09f8u,0x0238u,0x03b8u,0x0108u,0x0108u,
++    0x0348u,0x0088u,0x0088u,0x01c8u,0x08c8u,0x01c8u,0x03c8u,0x0208u,0x0d08u,0x0108u,
++    0x00c8u,0x3118u,0x0098u,0x02d8u,0x01d8u,0x00a8u,0x03e8u,0x04e8u,0x00e8u,0x1138u,
++    0x0138u,0x0378u,0x04b8u,0x04b8u,0x01f8u,0x0038u,0x13f8u,0x000cu,0x0bdcu,0x002cu,
++    0x222cu,0x3e6cu,0x38acu,0x24ecu,0x00ecu,0x297cu,0x0afcu,0x003cu,0x004cu,0x0000u,
++    0x0120u,0x00a0u,0x0020u,0x0860u,0x0660u,0x0070u,0x8d70u,0x00b0u,0x0030u,0x0040u,
++    0x0300u,0x0d80u,0x0000u,0x8200u,0x0040u,0x0940u,0x3280u,0x3080u,0x0080u,0x0e10u,
++    0x0250u,0x00d0u,0x0090u,0x0310u,0x2350u,0x0220u,0x0360u,0x0460u,0x3de0u,0x00e0u,
++    0x0e20u,0x0220u,0x37a0u,0x01e0u,0x0fe0u,0x0360u,0x0630u,0x0e30u,0x0970u,0x0070u,
++    0x24b0u,0x3af0u,0x0530u,0x0c30u,0x2930u,0x0070u,0x03b0u,0x2244u,0x0044u,0x0a84u,
++    0x0384u,0x0004u,0x04c4u,0x00c4u,0x0854u,0x1354u,0x3d94u,0x0a14u,0x08a4u,0xb3a4u,
++    0x0c24u,0x00e4u,0x0934u,0x8e34u,0x0c34u,0x0074u,0x3db4u,0x82b4u,0x31b4u,0x08f4u,
++    0x0e34u,0x0074u,0x02b4u,0x03f4u,0x0ac8u,0xe2c8u,0x0018u,0x0058u,0x2598u,0x0928u,
++    0x0328u,0x0c68u,0x02a8u,0x00a8u,0x0038u,0x0138u,0x0038u,0x0348u,0x0a48u,0x0088u,
++    0x07c8u,0x00c8u,0x0208u,0x03c8u,0x0358u,0x0158u,0x0198u,0x0098u,0x00d8u,0x00a8u,
++    0x00b8u,0x0038u,0x004cu,0x002cu,0x002cu,0x066cu,0x00fcu,0x013cu,0x00fcu,0x018cu,
++    0x062cu,0x0210u,0x0050u,0x0360u,0x00a0u,0x01e0u,0x0d70u,0x00f0u,0x00f0u,0x0090u,
++    0x3660u,0x3aa0u,0x0010u,0x00d0u,0x0c30u,0x0e94u,0x0014u,0x0354u,0x0874u,0x0384u,
++    0x0204u,0x1b04u,0x3844u,0x3884u,0xe184u,0xacc4u,0x00d4u,0x0034u,0x0608u,0x0c88u,
++    0x0088u,0x0188u,0x29e8u,0x0e68u,0x23a8u,0x03e8u,0x0108u,0x0308u,0x0008u,0x3c48u,
++    0x0e88u,0x0388u,0x0d88u,0x0298u,0x0118u,0x0258u,0x0218u,0x0398u,0x0f58u,0x05e8u,
++    0x0468u,0x05a8u,0x02f8u,0x0238u,0x0278u,0x03b8u,0x2938u,0x02d8u,0x0138u,0x0278u,
++    0x0008u,0x00c8u,0x0028u,0x29e8u,0x02a8u,0x03b8u,0x020cu,0x033cu,0x023cu,0x033cu,
++    0x128cu,0x0c5cu,0x081cu,0x005cu,0x006cu,0x036cu,0x030cu,0x068cu,0x0f0cu,0x184cu,
++    0x034cu,0x034cu,0x03ccu,0x0f0cu,0x348cu,0x3f1cu,0x345cu,0x005cu,0x03dcu,0x00dcu,
++    0x01ecu,0x022cu,0x0c2cu,0x026cu,0x246cu,0x03acu,0x3cacu,0x023cu,0x00bcu,0x000cu,
++    0x3a0cu,0x0181u,0x0001u,0x3dc1u,0x0001u,0x0391u,0x01d1u,0x0051u,0x00d1u,0x0021u,
++    0x0d61u,0x0fa1u,0x0021u,0x0321u,0x3ce1u,0x00a1u,0x2971u,0x0031u,0x0131u,0x0871u,
++    0x0d71u,0x0371u,0x36b1u,0x0bc1u,0xe381u,0x1201u,0x0001u,0x0001u,0x0041u,0x0121u,
++    0x0021u,0x4df1u,0x0131u,0x0231u,0x0031u,0x0205u,0x29c5u,0x0045u,0x02d5u,0x0015u,
++    0x0095u,0x08d5u,0x0125u,0x0025u,0x0025u,0x0865u,0x0765u,0x0025u,0x00a5u,0x03e5u,
++    0x0435u,0x0075u,0x0035u,0x3cb5u,0x0035u,0x0045u,0x0085u,0x01c5u,0x00c5u,0x0ac5u,
++    0x0005u,0x0d55u,0x0095u,0x0325u,0x0125u,0x02a5u,0x08e5u,0x0075u,0x01f5u,0x0035u,
++    0x0089u,0x03c9u,0x0019u,0x0059u,0x0019u,0x0e59u,0x0029u,0x00e9u,0x0029u,0x0f29u,
++    0x0c69u,0x0069u,0x0be9u,0x02e9u,0x08e9u,0x05f9u,0x08f9u,0x00b9u,0x0039u,0x0549u,
++    0x0089u,0xe389u,0x01c9u,0x0219u,0x0199u,0x0069u,0x03a9u,0x03e9u,0x02e9u,0x08e9u,
++    0x0379u,0x004du,0x002du,0x03adu,0x00adu,0x00edu,0x02fdu,0x0c41u,0x0091u,0x0f11u,
++    0x3851u,0x0021u,0x0021u,0x0121u,0x0421u,0x0821u,0x0161u,0x38a1u,0x0031u,0x00b1u,
++    0x0031u,0x0871u,0x0071u,0x0031u,0x1221u,0x0f61u,0x00a1u,0x01e1u,0x09e1u,0x0bf1u,
++    0x03e5u,0x0385u,0x00d5u,0x0155u,0x0865u,0x0525u,0x0065u,0x0035u,0x0005u,0x0085u,
++    0x0085u,0x03c5u,0x0015u,0x0e95u,0x0025u,0x02a5u,0x03a5u,0x00e5u,0x00e5u,0x0035u,
++    0x00c9u,0x3c09u,0x0019u,0x0029u,0x00e9u,0x0569u,0x04b9u,0x09f9u,0x0a39u,0x00b9u,
++    0x0009u,0x0009u,0x0249u,0x0389u,0x0089u,0x03c9u,0x3dc9u,0x0309u,0x0209u,0x0019u,
++    0x0119u,0x00d9u,0x3829u,0x02e9u,0x00e9u,0x03b9u,0x008du,0x03cdu,0x001du,0x035du,
++    0x08ddu,0x002du,0x002du,0x0341u,0x0091u,0x0051u,0x08a1u,0x23e1u,0x0021u,0x03a1u,
++    0x0a21u,0x0021u,0x01e1u,0x3ce1u,0x0031u,0x0031u,0x0071u,0x0231u,0x0001u,0x0741u,
++    0x0381u,0x03c1u,0x6441u,0x0d51u,0x0251u,0x0c91u,0x0091u,0x0021u,0x00a1u,0x0805u,
++    0x0055u,0x0055u,0x00e5u,0x0025u,0x0025u,0x3af5u,0x0309u,0x0c49u,0x0019u,0x0019u,
++    0x3059u,0x0e59u,0x0029u,0x0329u,0x0029u,0x0029u,0x00a9u,0x0aa9u,0x00e9u,0x4db9u,
++    0x00f9u,0x0139u,0x00b9u,0x0239u,0x000du,0x001du,0x022du,0x012du,0x02adu,0x022du,
++    0x0e6du,0x00edu,0x012du,0x03adu,0x00edu,0x083du,0x018du,0x0001u,0x00a1u,0x0001u,
++    0xd781u,0x0011u,0x02a5u,0x0015u,0x1115u,0x3c95u,0x0049u,0x0cd9u,0x0e29u,0x02e9u,
++    0x0c29u,0x03a9u,0x0ea9u,0x0de9u,0x0049u,0x0349u,0x0289u,0x3089u,0x0309u,0x3049u,
++    0x0a89u,0xefc9u,0x0e19u,0x3159u,0x0a99u,0x0119u,0x3619u,0x11d9u,0x0c19u,0x0ed9u,
++    0x0329u,0x0229u,0xe0a9u,0x03e9u,0x39e9u,0x0239u,0x0c39u,0x0079u,0x09b9u,0x14f9u,
++    0x0c39u,0xf239u,0x00b9u,0x0f39u,0x0379u,0x0db9u,0x00a9u,0x021du,0x0c6du,0x00fdu,
++    0x008du,0x03adu,0x0c41u,0x08d1u,0x0021u,0x00f1u,0x3e41u,0x0381u,0x0351u,0x0131u,
++    0x0009u,0x0099u,0x0019u,0x32b9u,0x0039u,0x004du,0x001du,0x00adu,0x016du,0x0a6du,
++    0x006du,0x00fdu,0xa861u,0x0081u,0x0081u,0x2d31u,0x0031u,0x0045u,0x0005u,0x0c85u,
++    0x0025u,0x2865u,0x00f5u,0x0035u,0x2135u,0x0035u,0x08f5u,0x0075u,0x0009u,0x0059u,
++    0x0129u,0x00e9u,0x0001u,0x0101u,0x0281u,0x0801u,0x00c1u,0x0011u,0x00a1u,0x1361u,
++    0x0ae1u,0x0061u,0x0231u,0x0271u,0x0171u,0x38b1u,0x0031u,0x0031u,0x00b1u,0x37f1u,
++    0x0231u,0x00f1u,0x0801u,0x0041u,0x0281u,0x00c1u,0x0bc1u,0x00d1u,0x0011u,0x0111u,
++    0x0211u,0x0bd1u,0x02a1u,0x0021u,0x0761u,0x00e1u,0x08a1u,0x0af1u,0x08f1u,0x0131u,
++    0x0085u,0x3e05u,0x3885u,0x0e05u,0x0015u,0x00d5u,0x0355u,0x0015u,0x0025u,0x0365u,
++    0x0065u,0x00a5u,0x01e5u,0x00f5u,0x01f5u,0x0035u,0x0235u,0x0009u,0x0089u,0x23c9u,
++    0x0109u,0x0049u,0x0059u,0x0d29u,0x0069u,0x00a9u,0x38f9u,0x0039u,0x01b9u,0x0039u,
++    0x0139u,0x034du,0x045du,0x082du,0x022du,0x012du,0x0efdu,0x0c6du,0x0942u,0x0002u,
++    0x0052u,0x0c92u,0x0012u,0x0052u,0x0092u,0x0292u,0x0012u,0x04a2u,0x0022u,0x0122u,
++    0x0c22u,0x0262u,0x29e2u,0x04e2u,0x0062u,0x0122u,0x0122u,0x0962u,0x0262u,0x0c62u,
++    0x11a2u,0x0072u,0x00f2u,0x08f2u,0x0132u,0x4632u,0x0072u,0x0db2u,0x08f2u,0x2e72u,
++    0x0032u,0x0e02u,0x0082u,0x0bc2u,0x00c2u,0x1842u,0x0102u,0x0042u,0x0c92u,0x00d2u,
++    0x0822u,0x0ea2u,0x29e2u,0x00e2u,0x0322u,0x0062u,0x0362u,0x03a2u,0x0072u,0x04f2u,
++    0x0132u,0x0272u,0x0106u,0xd586u,0x0056u,0x2956u,0x0066u,0x0026u,0x2e66u,0x02a6u,
++    0x03e6u,0x0426u,0x0aa6u,0x0e36u,0x00f6u,0x04f6u,0x0036u,0x0036u,0x0bf6u,0x014au,
++    0x010au,0x0d4au,0x002au,0x0e2au,0x2b6au,0x0c6au,0x23eau,0x01eau,0x00aau,0x012au,
++    0x002au,0x19aau,0xb7bau,0x087au,0x0a7au,0x02bau,0x93bau,0x00fau,0x003au,0x007au,
++    0x004eu,0x095eu,0x001eu,0xd9deu,0x013eu,0x0b3eu,0xaa7eu,0x007eu,0x00feu,0x04feu,
++    0x053eu,0x38feu,0x007eu,0x00d2u,0x0022u,0x0962u,0x0ea2u,0x03f2u,0x0a72u,0x02f2u,
++    0x0082u,0x0042u,0x0002u,0x3712u,0x3052u,0x21d2u,0x0c62u,0x00e2u,0x00f2u,0x0032u,
++    0x1af2u,0x12f2u,0x0232u,0x00f2u,0x00f2u,0x0006u,0x0356u,0x004au,0x00dau,0x026au,
++    0x012au,0x04aau,0x01eau,0x003au,0x043au,0x003au,0x197au,0x007au,0x013au,0x003au,
++    0x204eu,0x082eu,0x00eeu,0x003eu,0x0012u,0x00c2u,0x0c12u,0x0152u,0x0b32u,0x0e32u,
++    0x0932u,0x3e72u,0x02c2u,0x0202u,0x20b2u,0x00a2u,0x0016u,0x0216u,0x0056u,0x0236u,
++    0x0016u,0x00c6u,0x0006u,0x00d6u,0x06b6u,0x00dau,0x000au,0x000au,0x029au,0x025au,
++    0x00dau,0x008au,0x008au,0x299au,0x03aau,0x0a7au,0x018au,0x034au,0x084au,0x020au,
++    0xe24au,0x021au,0x0e1au,0x495au,0x086au,0x11beu,0x021eu,0x2a3eu,0x023eu,0x0fbeu,
++    0x01feu,0x004eu,0x008eu,0x008eu,0x002eu,0x022eu,0x087eu,0x08feu,0x00aeu,0x00c2u,
++    0x0102u,0x0012u,0x0092u,0x0012u,0x0092u,0x0022u,0x0122u,0x0062u,0x21e2u,0x0222u,
++    0x0022u,0x0e22u,0x0062u,0x0ea2u,0x03e2u,0x00f2u,0x0132u,0x0072u,0x3872u,0x06b2u,
++    0x28f2u,0x00f2u,0x0032u,0x38b2u,0x0002u,0x0f82u,0x0082u,0x38c2u,0x2052u,0x0022u,
++    0x3d22u,0x0522u,0x01a2u,0x08a2u,0x3062u,0x0da2u,0x0ae2u,0x0032u,0x00a6u,0x02e6u,
++    0x0326u,0x41f6u,0x0286u,0x0186u,0x0bc6u,0x0006u,0x0016u,0x0a16u,0x0056u,0x0396u,
++    0x0066u,0x20a6u,0x0026u,0x06f6u,0x0136u,0x00f6u,0x0006u,0x0c86u,0x07c6u,0x00c6u,
++    0x00c6u,0x0306u,0x0106u,0x0136u,0x0076u,0x01b6u,0x008au,0x00cau,0x039au,0x021au,
++    0x001au,0x005au,0x002au,0x00eau,0x006au,0x21eau,0x29eau,0xa77au,0x11fau,0x00fau,
++    0x0b3au,0x38fau,0x3e3au,0x083au,0x023au,0x070au,0x034au,0x310au,0x084au,0x088au,
++    0x38cau,0x0fcau,0x38cau,0x001au,0x001au,0x389au,0x039au,0xf69au,0x0adau,0x0cdau,
++    0x00dau,0x212au,0x3c2au,0x032au,0x0d6au,0x226au,0x306au,0x0eaau,0x01aau,0xf8aau,
++    0x22eau,0x30eau,0x00eau,0x01eau,0x014eu,0x190eu,0x005eu,0x009eu,0x00deu,0x25aeu,
++    0x012eu,0x016eu,0x03aeu,0x312eu,0x0f6eu,0x0eaeu,0x00eeu,0x007eu,0x003eu,0x01feu,
++    0x062eu,0x3d4eu,0x2f8eu,0x238eu,0xa7ceu,0x011eu,0x00deu,0x00deu,0x00eeu,0x0d02u,
++    0x2a02u,0x0002u,0x0042u,0x0202u,0x0242u,0x0052u,0x0092u,0x00d2u,0x0352u,0x00a2u,
++    0x0122u,0x0a22u,0x0062u,0x0062u,0x0022u,0x0032u,0x0872u,0x0232u,0x0032u,0x02b2u,
++    0x0302u,0x0042u,0x0ac2u,0x0102u,0x05c2u,0x0502u,0x0d02u,0x0242u,0x0282u,0x04c2u,
++    0x00c2u,0x3052u,0x0a92u,0x03d2u,0x0a52u,0x0c92u,0x21d2u,0x0c12u,0x0312u,0x0c12u,
++    0x0452u,0x00d2u,0x0922u,0x8222u,0x0262u,0x03a2u,0x0822u,0x0322u,0x00e2u,0x08a2u,
++    0x0922u,0x0c22u,0x0062u,0x0ea2u,0x09e2u,0x0332u,0x1232u,0x0f72u,0x0bb2u,0x3ab2u,
++    0x0df2u,0x0272u,0x30b2u,0x0af2u,0x29b2u,0x0432u,0x0c72u,0x0232u,0x09f6u,0x0006u,
++    0x0a06u,0x0006u,0x0046u,0x0006u,0x0046u,0x0056u,0x0356u,0x0056u,0x0066u,0x00e6u,
++    0x01a6u,0x0076u,0x04f6u,0x0136u,0x0236u,0x000au,0x03cau,0x038au,0x0fcau,0x0c4au,
++    0x022au,0x006au,0x016au,0x00aau,0x003au,0x033au,0x017au,0x00bau,0x00fau,0x013au,
++    0x080eu,0x000eu,0x001eu,0x001eu,0x002eu,0x0ceeu,0x012eu,0x0003u,0x0103u,0x3c83u,
++    0x0013u,0x0053u,0x0013u,0x0a93u,0x0293u,0x00d3u,0x03d3u,0x0023u,0x01a3u,0x0023u,
++    0x3773u,0x17b3u,0x0033u,0x04f3u,0x0033u,0x0033u,0x0043u,0x0083u,0x0083u,0x23c3u,
++    0x0083u,0x0213u,0x0693u,0x0213u,0xebd3u,0xa6a3u,0x03e3u,0x0223u,0x0823u,0x0e63u,
++    0x00e3u,0x0003u,0x0483u,0x0ac3u,0x00c3u,0x0283u,0x0c83u,0x29c3u,0xf6c3u,0x0003u,
++    0x0043u,0x3893u,0x0c13u,0x0053u,0x2263u,0x0a63u,0x00e3u,0x08e3u,0x0c63u,0x01e3u,
++    0x29f3u,0x01f3u,0x02f3u,0x0233u,0x0e07u,0x0347u,0x3947u,0x0087u,0x0007u,0x0147u,
++    0x1587u,0x0117u,0x0357u,0x0097u,0x0097u,0x08d7u,0x0127u,0x0027u,0x03a7u,0x00a7u,
++    0x03a7u,0x81e7u,0x00e7u,0x0a67u,0x01e7u,0x0577u,0x0037u,0x1947u,0x0047u,0x0007u,
++    0x0047u,0x0357u,0x0097u,0x0e17u,0x0057u,0x0357u,0x08d7u,0x2167u,0x01a7u,0x0027u,
++    0x0067u,0x0227u,0x08f7u,0x0cf7u,0x0037u,0x0037u,0x00c7u,0x04c7u,0x0017u,0x0157u,
++    0x0097u,0x0397u,0x0177u,0x0007u,0x0087u,0x0207u,0x2087u,0x0017u,0x0017u,0x0d57u,
++    0x0097u,0x0867u,0x00e7u,0x00e7u,0x01f7u,0x014bu,0x038bu,0x005bu,0x006bu,0x07abu,
++    0x010bu,0x004bu,0x008bu,0x015bu,0x00ebu,0x008bu,0x080bu,0x044bu,0x004bu,0x000bu,
++    0x00dbu,0x021bu,0x211bu,0x005bu,0xa7dbu,0x00dbu,0x0a2bu,0x006bu,0x00abu,0x03abu,
++    0x00ebu,0x007bu,0x00bbu,0x00bbu,0x00bbu,0x01fbu,0x000bu,0x008bu,0x11cbu,0x02cbu,
++    0x010bu,0x110bu,0x000bu,0x014bu,0x008bu,0x021bu,0x001bu,0x081bu,0x005bu,0x009bu,
++    0x0d9bu,0x035bu,0x016bu,0x2babu,0x02abu,0x03abu,0x00ebu,0x032bu,0x002bu,0x066bu,
++    0x003bu,0x023bu,0x0c3bu,0x4a7bu,0x010fu,0x2d0fu,0x014fu,0x004fu,0x0e4fu,0x028fu,
++    0x008fu,0x038fu,0x00cfu,0x00cfu,0x010fu,0x010fu,0x008fu,0x008fu,0x088fu,0x011fu,
++    0x015fu,0x019fu,0x012fu,0x10afu,0x00afu,0x01afu,0x03afu,0x00efu,0xd32fu,0x0c2fu,
++    0x016fu,0x06afu,0x15efu,0x383fu,0x017fu,0x04bfu,0x007fu,0x304fu,0x0d8fu,0x0ccfu,
++    0x3c0fu,0x004fu,0x080fu,0x085fu,0x021fu,0x3c5fu,0x00dfu,0x08afu,0x002fu,0x03afu,
++    0x0cefu,0x022fu,0x0dafu,0x08afu,0x002fu,0x006fu,0x006fu,0x36afu,0x2eafu,0x0cefu,
++    0x30bfu,0x24ffu,0x394fu,0x028fu,0x008fu,0x028fu,0x020fu,0x030fu,0x035fu,0x009fu,
++    0x019fu,0x04dfu,0x00afu,0x062fu,0x2bafu,0x02efu,0x08ffu,0x0043u,0x0143u,0x0013u,
++    0x0053u,0x0e13u,0x0053u,0x0063u,0x0023u,0x0c63u,0x0073u,0x00f3u,0x0af3u,0x0073u,
++    0x0103u,0x0083u,0x0053u,0x0023u,0x0e23u,0x0da3u,0x00e3u,0x00a3u,0x00f3u,0x00f3u,
++    0x0187u,0x00c7u,0x0087u,0x0087u,0x0e87u,0x0087u,0x00c7u,0x0197u,0x00d7u,0x35e7u,
++    0x0027u,0x0367u,0x03a7u,0x00b7u,0x20b7u,0x0c47u,0x0007u,0x0217u,0x00d7u,0x0827u,
++    0x0027u,0x00e7u,0x0027u,0x0027u,0x03f7u,0x0077u,0x03cbu,0x200bu,0x030bu,0x210bu,
++    0x000bu,0x871bu,0x0c5bu,0x021bu,0x0b2bu,0xeaabu,0x002bu,0x036bu,0x356bu,0x006bu,
++    0x01ebu,0x002bu,0x006bu,0x01abu,0x012bu,0x20abu,0x36ebu,0x00fbu,0x013bu,0x3dbbu,
++    0x023bu,0x023bu,0x00bbu,0x003bu,0x010bu,0x000bu,0x054bu,0x014bu,0x024bu,0x878bu,
++    0x008bu,0x01cbu,0x04cbu,0x00cbu,0x030bu,0x000bu,0x008bu,0x011bu,0x001bu,0x011bu,
++    0x215bu,0x009bu,0x009bu,0x0dabu,0x04ebu,0x013bu,0x003bu,0x037bu,0x32bbu,0x03fbu,
++    0x01fbu,0x003bu,0x000fu,0x29dfu,0x012fu,0x002fu,0x04afu,0x0c6fu,0x00afu,0x01efu,
++    0x034fu,0x0f8fu,0x001fu,0x009fu,0x03dfu,0x002fu,0x002fu,0x106fu,0x00d7u,0x148bu,
++    0x010bu,0x08cbu,0x004bu,0x238bu,0x020bu,0x008bu,0x091bu,0x019bu,0x3a1bu,0x2a5bu,
++    0x039bu,0x00dbu,0x38dbu,0x2e9bu,0x049bu,0x017bu,0x13fbu,0x053bu,0x030bu,0x009bu,
++    0x019bu,0x00abu,0x022bu,0x033bu,0x020bu,0x001bu,0x004fu,0x000fu,0x000fu,0x074fu,
++    0x3c4fu,0x013fu,0x3d5fu,0x0e03u,0x0bc3u,0x00d3u,0x0053u,0x0c53u,0x00d3u,0x0023u,
++    0x0763u,0x02a3u,0x3e63u,0x00f3u,0x0373u,0x0453u,0x0cd3u,0x0a23u,0x0be3u,0x00e3u,
++    0x0023u,0x0d63u,0x29e3u,0x00e3u,0x04f3u,0x2233u,0x0107u,0x3887u,0x3e47u,0x3ac7u,
++    0x0207u,0x00c7u,0x0457u,0x04e7u,0x0967u,0x13e7u,0x03e7u,0x0037u,0x0377u,0x04f7u,
++    0x0137u,0x0077u,0x010bu,0x001bu,0x001bu,0x281bu,0x02dbu,0x003bu,0x013bu,0x0013u,
++    0x0293u,0x00d3u,0x0053u,0x0053u,0x0f93u,0x00e3u,0x0863u,0x00a3u,0x29a3u,0x0073u,
++    0x00b3u,0x00f3u,0x0233u,0x0033u,0x0033u,0x0743u,0x0a83u,0x0083u,0x04c3u,0x21c3u,
++    0x0003u,0x1903u,0x0843u,0x0093u,0x0a13u,0x00f3u,0x0033u,0x0047u,0x00c7u,0x0307u,
++    0x0107u,0x0087u,0x0087u,0x0097u,0x22d7u,0x0007u,0x01c7u,0x0017u,0x0017u,0x0057u,
++    0x0027u,0x0e27u,0x0027u,0x0067u,0x0067u,0x08a7u,0x08e7u,0x0027u,0x0a37u,0x0037u,
++    0x0077u,0x3cb7u,0x005bu,0x022bu,0x082bu,0x002bu,0x006bu,0x002bu,0x006bu,0x006bu,
++    0x03abu,0x01ebu,0x008bu,0x010bu,0x07cbu,0x03dbu,0x00dbu,0x01abu,0x0023u,0x0083u,
++    0x0e53u,0x003bu,0x01bbu,0x01fbu,0x0083u,0x00a3u,0x002bu,0x002bu,
++};
++
++static const uint8_t bip39_len[LUKS2_WORDLIST_COUNT] = {
++    7,7,4,5,5,6,6,8,6,5,6,8,7,6,7,4,8,7,6,3,
++    6,5,7,6,5,3,6,7,6,5,5,7,6,7,6,6,6,5,3,5,
++    5,5,3,3,7,5,5,5,7,5,5,3,5,5,6,5,5,7,4,5,
++    6,7,7,5,6,6,7,6,7,5,5,5,6,5,8,6,7,6,7,7,
++    7,3,5,7,6,5,7,5,4,6,4,5,5,3,5,5,4,6,7,6,
++    6,5,3,8,6,7,3,6,7,5,6,6,6,7,4,6,6,8,7,7,
++    5,6,4,6,4,6,7,7,5,5,5,4,7,5,7,4,4,8,5,5,
++    3,7,7,4,6,6,6,3,6,7,6,4,5,6,6,5,4,6,7,6,
++    4,6,5,6,6,7,5,4,5,7,4,6,6,7,6,7,3,4,4,7,
++    4,5,6,5,5,5,7,5,5,5,5,5,7,6,4,4,5,5,4,4,
++    4,4,4,5,4,5,6,6,6,4,6,6,3,3,7,5,5,5,5,5,
++    6,5,6,5,6,5,5,8,6,6,5,7,5,5,6,5,6,7,5,4,
++    4,6,6,6,6,6,5,3,8,4,6,5,4,7,5,5,6,4,4,4,
++    4,6,4,3,5,6,5,6,5,6,6,7,7,7,3,6,4,5,6,5,
++    4,4,4,6,6,6,3,7,5,8,6,6,5,7,4,7,6,6,6,7,
++    6,7,5,5,8,6,5,7,6,5,4,5,5,6,4,6,5,7,5,5,
++    7,6,6,7,7,5,5,5,8,6,7,4,5,5,4,7,4,4,5,5,
++    6,5,6,5,5,6,4,5,4,5,5,5,5,4,5,7,6,5,5,7,
++    4,6,4,4,7,5,6,7,4,7,5,6,7,7,7,7,8,7,8,7,
++    8,4,4,6,4,5,4,4,7,4,6,5,7,6,6,6,5,6,5,6,
++    5,4,5,5,6,5,5,5,6,5,4,7,5,5,6,4,5,6,5,7,
++    5,6,7,6,5,3,7,4,7,3,8,7,7,7,5,7,6,4,5,3,
++    6,4,5,6,6,4,8,4,3,4,6,6,6,8,6,7,8,8,4,7,
++    6,4,6,5,7,6,6,6,7,4,6,6,7,5,6,6,8,6,6,4,
++    7,7,6,6,7,6,6,7,4,7,5,4,6,4,6,7,7,7,6,8,
++    6,4,8,8,7,4,7,8,7,8,6,6,7,5,6,8,3,4,7,6,
++    6,6,5,4,4,6,4,5,6,5,7,4,5,5,5,5,5,4,5,4,
++    4,3,4,4,4,6,4,5,4,5,7,5,5,5,4,5,6,4,4,4,
++    7,7,4,4,7,6,3,5,6,5,5,8,7,7,8,8,5,4,6,6,
++    7,6,7,6,7,5,6,5,3,7,7,5,6,7,6,6,7,5,6,6,
++    6,6,6,5,6,5,8,7,5,5,3,5,5,7,5,5,6,5,7,6,
++    7,6,8,4,5,6,5,7,6,8,6,7,6,7,8,7,7,5,5,4,
++    6,6,6,6,7,6,7,6,5,3,7,6,4,7,4,5,5,4,5,4,
++    6,6,3,5,7,4,7,3,5,6,7,5,8,7,8,7,3,4,4,6,
++    5,8,5,5,3,5,7,5,6,4,4,6,5,4,4,6,6,4,4,5,
++    6,4,3,7,3,4,5,5,4,6,4,6,4,5,5,5,6,5,5,3,
++    4,5,3,4,4,6,4,4,5,6,6,4,7,5,7,6,6,5,3,7,
++    5,8,5,6,6,4,5,5,5,6,5,4,3,5,7,4,6,6,4,6,
++    7,4,3,6,7,6,6,7,3,4,4,6,5,4,7,6,5,6,7,7,
++    5,5,4,6,6,7,4,4,4,6,5,5,5,7,5,5,5,5,4,4,
++    4,7,4,4,5,7,6,6,6,4,4,5,5,5,5,5,7,5,5,4,
++    5,4,7,5,4,5,5,5,5,5,6,3,3,5,4,4,6,7,4,5,
++    6,4,5,7,3,4,4,6,4,6,5,5,8,6,5,6,4,3,4,6,
++    4,4,4,3,4,7,5,6,4,4,7,6,4,5,4,4,4,6,5,8,
++    4,5,4,5,3,4,5,6,5,7,6,4,6,5,4,7,6,3,4,4,
++    8,4,6,3,7,7,5,7,7,6,6,6,7,7,4,7,6,8,5,8,
++    6,8,6,7,6,6,7,7,6,6,6,5,8,5,7,6,6,6,7,7,
++    6,8,4,6,6,7,4,6,7,5,4,5,6,6,3,4,7,5,5,5,
++    3,4,4,7,3,5,5,4,6,6,4,4,8,4,4,7,3,4,3,6,
++    4,7,4,3,7,4,6,4,4,5,5,4,3,5,5,6,4,4,4,8,
++    6,5,5,5,5,7,4,3,4,7,5,4,6,4,5,5,7,4,3,5,
++    6,7,5,4,6,4,7,6,6,5,4,7,7,7,4,4,5,4,4,5,
++    4,4,6,4,6,4,6,4,4,7,5,4,5,6,4,4,7,4,6,4,
++    5,5,7,6,5,5,6,6,7,3,5,6,4,4,4,5,4,6,3,6,
++    7,5,7,6,5,6,5,6,6,6,8,4,4,6,5,8,4,6,6,7,
++    4,6,4,7,4,8,5,5,6,4,6,6,7,4,5,5,5,5,4,7,
++    5,6,6,8,4,7,5,4,7,5,6,7,6,6,4,7,3,5,7,6,
++    5,6,3,6,7,6,7,5,4,5,4,7,8,6,6,5,8,5,4,5,
++    4,6,4,8,6,6,8,5,4,6,6,7,4,5,4,6,6,5,6,6,
++    4,4,4,8,7,7,6,5,4,3,7,7,5,4,4,4,5,5,5,7,
++    6,6,5,4,7,4,7,6,5,3,7,6,5,3,3,4,6,6,7,7,
++    6,7,5,5,7,4,3,5,6,5,3,4,3,5,7,4,4,3,5,6,
++    4,4,5,7,6,6,6,5,7,5,8,5,6,8,6,7,5,7,5,6,
++    7,4,4,4,3,5,6,6,5,4,6,4,4,6,4,5,5,5,7,5,
++    6,6,4,6,5,4,5,4,7,6,7,5,4,7,5,6,4,7,7,3,
++    7,6,6,6,7,6,6,3,5,5,6,8,5,6,7,5,3,6,4,5,
++    4,7,4,6,5,5,5,6,7,5,4,6,6,5,4,6,4,4,5,5,
++    4,6,4,4,4,7,7,8,8,4,6,7,7,6,5,8,6,7,6,7,
++    7,6,7,5,5,7,5,8,6,7,5,7,7,7,6,7,7,7,5,8,
++    7,7,5,7,6,7,4,4,5,7,5,5,5,8,6,7,5,4,3,6,
++    7,7,7,7,8,5,4,4,5,6,7,4,4,5,5,4,4,5,5,4,
++    5,6,5,5,4,4,6,5,3,5,5,4,6,5,7,6,7,6,6,7,
++    6,7,6,6,6,6,7,6,5,7,6,4,6,8,6,6,6,5,4,6,
++    6,6,7,6,7,6,8,6,8,8,6,6,7,6,7,6,6,6,6,3,
++    6,4,4,4,5,5,5,5,4,4,6,4,6,5,5,4,5,5,6,6,
++    7,4,6,4,4,6,5,5,5,5,6,4,3,4,3,6,5,3,6,7,
++    4,4,5,6,5,4,6,4,6,4,7,7,5,7,4,3,5,4,5,7,
++    5,6,6,7,8,8,5,5,6,6,5,3,6,6,4,6,6,7,8,4,
++    4,7,6,4,7,6,5,8,6,7,7,6,5,5,6,5,7,5,4,5,
++    7,6,5,5,4,6,5,4,5,4,5,8,5,6,5,7,3,7,4,4,
++    5,5,4,6,4,5,6,7,6,5,4,5,6,7,3,4,5,6,3,5,
++    4,5,5,4,4,5,7,5,5,6,4,6,4,4,5,5,5,5,5,6,
++    5,5,4,5,4,4,6,6,4,4,4,5,7,5,8,5,7,4,4,5,
++    4,4,5,4,6,5,5,5,7,5,5,7,5,5,5,6,5,6,5,4,
++    6,5,5,7,5,5,4,5,6,6,3,6,7,8,6,7,5,5,6,5,
++    5,5,5,4,5,5,4,4,6,5,5,5,5,7,5,5,5,5,8,6,
++    6,6,8,7,5,7,5,7,6,6,7,4,6,6,5,7,4,6,3,5,
++    6,5,6,7,4,7,5,8,8,6,7,7,7,5,4,5,5,5,5,4,
++    5,6,5,6,7,5,6,5,6,3,4,6,4,4,4,6,4,5,6,4,
++    5,4,4,3,6,6,4,4,4,4,5,4,5,4,6,5,4,5,4,7,
++    5,6,5,5,7,6,4,5,4,6,4,4,3,5,6,5,5,7,5,7,
++    3,8,6,5,6,8,4,6,7,4,5,3,5,6,5,7,8,4,5,7,
++    6,5,4,3,5,5,7,6,5,8,4,5,6,4,5,4,5,5,5,5,
++    7,4,4,6,7,5,4,5,7,5,5,3,4,7,6,4,6,6,4,6,
++    6,6,5,4,5,3,4,7,4,8,6,7,5,7,5,4,6,6,7,7,
++    6,4,8,7,6,5,7,6,6,7,6,4,5,5,5,4,5,3,4,6,
++    7,5,7,6,6,5,5,6,5,3,6,5,7,4,5,7,6,6,7,5,
++    4,6,7,4,6,7,6,7,7,7,5,4,7,7,6,7,5,4,5,6,
++    5,5,5,5,4,7,6,4,6,4,5,4,4,4,6,4,7,4,7,4,
++    4,5,5,4,3,6,6,4,6,7,3,7,7,5,7,4,3,5,4,5,
++    5,4,5,4,7,4,5,4,4,4,3,6,4,4,4,6,6,4,6,4,
++    4,7,4,5,6,4,4,4,4,5,5,5,4,5,7,5,5,5,4,4,
++    6,3,5,5,5,4,4,3,
++};
++
 +static const uint8_t char_bucket_tbl[26] = {
-+    /* a..e -> 0 (Up) */
-+    0, 0, 0, 0, 0,
-+    /* f..l -> 1 (Right) */
-+    1, 1, 1, 1, 1, 1, 1,
-+    /* m..r -> 2 (Down) */
-+    2, 2, 2, 2, 2, 2,
-+    /* s..z -> 3 (Left) */
-+    3, 3, 3, 3, 3, 3, 3, 3
++    0, 0, 0, 0, 0,                 /* a..e -> 0 (Up) */
++    1, 1, 1, 1, 1, 1, 1,           /* f..l -> 1 (Right) */
++    2, 2, 2, 2, 2, 2,              /* m..r -> 2 (Down) */
++    3, 3, 3, 3, 3, 3, 3, 3         /* s..z -> 3 (Left) */
 +};
 +
 +const char *luks2_word_get(uint16_t word_id)
@@ -5739,49 +6057,28 @@ index 00000000..ff01cc58
 +    }
 +}
 +
-+/*
-+ * Optimal String Alignment (Damerau-Levenshtein) distance between a[0..al-1]
-+ * and b[0..bl-1], capped at 2 (exact 0 or 1, else 2).
-+ * Handles substitutions, insertions, deletions, and adjacent transpositions.
-+ */
-+static uint8_t osa_dist_le1(const uint8_t *a, size_t al,
-+                            const uint8_t *b, size_t bl)
++static inline uint16_t pack_buckets(const uint8_t *b, size_t n)
 +{
-+    if (al > bl + 1u || bl > al + 1u)
-+        return 2u;
-+    if (al > 10u || bl > 10u)
-+        return 2u;
++    uint16_t v = 0u;
++    for (size_t i = 0u; i < n; i++)
++        v |= (uint16_t)((uint16_t)(b[i] & 3u) << (2u * i));
++    return v;
++}
 +
-+    uint8_t prev2[12], prev1[12], curr[12];
-+    for (size_t j = 0; j <= bl; j++)
-+        prev1[j] = (uint8_t)j;
-+    memset(prev2, 2, sizeof(prev2));
++static inline uint16_t mask_for_len(size_t n)
++{
++    if (n >= 8u)
++        return 0xffffu;
++    return (uint16_t)((1u << (2u * n)) - 1u);
++}
 +
-+    for (size_t i = 1u; i <= al; i++) {
-+        curr[0] = (uint8_t)i;
-+        uint8_t row_min = curr[0];
-+        for (size_t j = 1u; j <= bl; j++) {
-+            uint8_t cost = (a[i - 1u] == b[j - 1u]) ? 0u : 1u;
-+            uint8_t v = (uint8_t)(prev1[j] + 1u);             /* deletion */
-+            uint8_t ins = (uint8_t)(curr[j - 1u] + 1u);       /* insertion */
-+            uint8_t sub = (uint8_t)(prev1[j - 1u] + cost);    /* sub/match */
-+            if (ins < v) v = ins;
-+            if (sub < v) v = sub;
-+            if (i > 1u && j > 1u &&
-+                a[i - 1u] == b[j - 2u] && a[i - 2u] == b[j - 1u]) {
-+                uint8_t tr = (uint8_t)(prev2[j - 2u] + 1u);   /* transposition */
-+                if (tr < v) v = tr;
-+            }
-+            if (v > 2u) v = 2u;
-+            curr[j] = v;
-+            if (v < row_min) row_min = v;
-+        }
-+        if (row_min > 1u)
-+            return 2u;
-+        memcpy(prev2, prev1, bl + 1u);
-+        memcpy(prev1, curr, bl + 1u);
-+    }
-+    return prev1[bl];
++/* Remove 2-bit symbol at index k from a packed 16-bit code */
++static inline uint16_t remove_sym(uint16_t code, size_t k)
++{
++    uint16_t lo_mask = (k == 0u) ? 0u : (uint16_t)((1u << (2u * k)) - 1u);
++    uint16_t lo = code & lo_mask;
++    uint16_t hi = (uint16_t)((code >> 2) & ~lo_mask);
++    return (uint16_t)(lo | hi);
 +}
 +
 +static void insert_sorted(struct luks2_word_match *out, size_t *count,
@@ -5790,7 +6087,6 @@ index 00000000..ff01cc58
 +    if (max_out == 0u)
 +        return;
 +
-+    /* Find insertion index ordered by (score, wlen, word_id) */
 +    size_t pos = *count;
 +    while (pos > 0u) {
 +        const struct luks2_word_match *p = &out[pos - 1u];
@@ -5823,56 +6119,121 @@ index 00000000..ff01cc58
 +    size_t count = 0u;
 +    uint16_t exact_cnt = 0u;
 +
-+    if (bucket_len == 0u) {
++    if (bucket_len == 0u || bucket_len > LUKS2_WORD_MAX_LEN + 1u) {
 +        if (total_exact)
-+            *total_exact = LUKS2_WORDLIST_COUNT;
++            *total_exact = (bucket_len == 0u) ? LUKS2_WORDLIST_COUNT : 0u;
 +        return 0u;
 +    }
 +
-+    uint8_t wcode[LUKS2_WORD_MAX_LEN + 2u];
-+    for (uint16_t id = 0u; id < LUKS2_WORDLIST_COUNT; id++) {
-+        const char *w = &bip39_blob[bip39_off[id]];
-+        size_t wlen = 0u;
-+        while (w[wlen] != '\0' && wlen < LUKS2_WORD_MAX_LEN) {
-+            wcode[wlen] = char_bucket_tbl[(uint8_t)(w[wlen] - 'a')];
-+            wlen++;
-+        }
-+
-+        /* 1. Exact trie prefix / exact full word */
-+        if (bucket_len <= wlen && memcmp(buckets, wcode, bucket_len) == 0) {
-+            exact_cnt++;
-+            struct luks2_word_match m = {
-+                .word_id = id,
-+                .score = (bucket_len == wlen) ? 0u : 1u,
-+                .wlen = (uint8_t)wlen
-+            };
-+            insert_sorted(out, &count, max_out, m);
-+            continue;
-+        }
-+
-+        /* 2. Fuzzy match (OSA dist == 1: typo, swap, extra/missed tap) */
-+        if (bucket_len >= 3u && bucket_len <= LUKS2_WORD_MAX_LEN + 1u) {
-+            uint8_t best = 2u;
-+            /* Check prefix of equal length (substitution / transposition) */
-+            if (bucket_len <= wlen) {
-+                uint8_t d = osa_dist_le1(buckets, bucket_len, wcode, bucket_len);
-+                if (d < best) best = d;
-+            }
-+            /* Check prefix of length bucket_len - 1 (extra tap / insertion) */
-+            if (best > 1u && bucket_len - 1u <= wlen) {
-+                uint8_t d = osa_dist_le1(buckets, bucket_len, wcode, bucket_len - 1u);
-+                if (d < best) best = d;
-+            }
-+            /* Check prefix of length bucket_len + 1 (skipped letter / deletion) */
-+            if (best > 1u && bucket_len + 1u <= wlen) {
-+                uint8_t d = osa_dist_le1(buckets, bucket_len, wcode, bucket_len + 1u);
-+                if (d < best) best = d;
-+            }
-+            if (best == 1u) {
++    /* Pass 1: blazing-fast exact 2-bit bitmask trie scan */
++    if (bucket_len <= LUKS2_WORD_MAX_LEN) {
++        uint16_t pat = pack_buckets(buckets, bucket_len);
++        uint16_t mask = mask_for_len(bucket_len);
++        for (uint16_t id = 0u; id < LUKS2_WORDLIST_COUNT; id++) {
++            uint8_t wl = bip39_len[id];
++            if (wl >= bucket_len && ((bip39_code[id] ^ pat) & mask) == 0u) {
++                exact_cnt++;
 +                struct luks2_word_match m = {
 +                    .word_id = id,
-+                    .score = (bucket_len == wlen) ? 2u : 3u,
-+                    .wlen = (uint8_t)wlen
++                    .score = (wl == bucket_len) ? 0u : 1u,
++                    .wlen = wl
++                };
++                insert_sorted(out, &count, max_out, m);
++            }
++        }
++    }
++
++    /*
++     * Pass 2: bit-parallel 1-edit Damerau-Levenshtein fuzzy scan (substitution,
++     * adjacent transposition, extra tap / insertion, skipped tap / deletion).
++     * Skipped when >= 6 exact matches already fill the visible screen!
++     */
++    if (bucket_len >= 3u && exact_cnt < 6u) {
++        uint16_t pat = (bucket_len <= 8u) ? pack_buckets(buckets, bucket_len) : 0u;
++        uint16_t mask = (bucket_len <= 8u) ? mask_for_len(bucket_len) : 0u;
++
++        /* Precompute adjacent-swapped patterns (length == bucket_len) */
++        uint16_t pat_swap[LUKS2_WORD_MAX_LEN];
++        size_t n_swap = 0u;
++        if (bucket_len <= LUKS2_WORD_MAX_LEN) {
++            for (size_t k = 0u; k + 1u < bucket_len; k++) {
++                if ((buckets[k] & 3u) == (buckets[k + 1u] & 3u))
++                    continue;
++                uint8_t tmp[LUKS2_WORD_MAX_LEN];
++                memcpy(tmp, buckets, bucket_len);
++                uint8_t t = tmp[k];
++                tmp[k] = tmp[k + 1u];
++                tmp[k + 1u] = t;
++                pat_swap[n_swap++] = pack_buckets(tmp, bucket_len);
++            }
++        }
++
++        /* Precompute 1-deleted patterns (user had 1 extra tap -> match len - 1) */
++        uint16_t pat_del[LUKS2_WORD_MAX_LEN + 1u];
++        size_t n_del = bucket_len;
++        uint16_t mask_m1 = mask_for_len(bucket_len - 1u);
++        for (size_t k = 0u; k < bucket_len; k++) {
++            uint8_t tmp[LUKS2_WORD_MAX_LEN];
++            size_t o = 0u;
++            for (size_t j = 0u; j < bucket_len; j++) {
++                if (j != k)
++                    tmp[o++] = buckets[j];
++            }
++            pat_del[k] = pack_buckets(tmp, bucket_len - 1u);
++        }
++
++        for (uint16_t id = 0u; id < LUKS2_WORDLIST_COUNT; id++) {
++            uint8_t wl = bip39_len[id];
++            uint16_t code = bip39_code[id];
++
++            /* Skip exact matches already added in Pass 1 */
++            if (bucket_len <= LUKS2_WORD_MAX_LEN &&
++                wl >= bucket_len && ((code ^ pat) & mask) == 0u)
++                continue;
++
++            bool fuzzy = false;
++
++            /* A. 1-bucket substitution or adjacent transposition (same len) */
++            if (bucket_len <= LUKS2_WORD_MAX_LEN && wl >= bucket_len) {
++                uint16_t diff = (uint16_t)((code ^ pat) & mask);
++                uint16_t pairs = (uint16_t)((diff | (diff >> 1)) & 0x5555u);
++                if (pairs != 0u && (pairs & (uint16_t)(pairs - 1u)) == 0u) {
++                    fuzzy = true;
++                } else {
++                    for (size_t k = 0u; k < n_swap; k++) {
++                        if (((code ^ pat_swap[k]) & mask) == 0u) {
++                            fuzzy = true;
++                            break;
++                        }
++                    }
++                }
++            }
++
++            /* B. Extra accidental tap (insertion in pattern) */
++            if (!fuzzy && wl >= bucket_len - 1u) {
++                for (size_t k = 0u; k < n_del; k++) {
++                    if (((code ^ pat_del[k]) & mask_m1) == 0u) {
++                        fuzzy = true;
++                        break;
++                    }
++                }
++            }
++
++            /* C. Skipped letter (deletion in pattern -> drop 1 sym from word) */
++            if (!fuzzy && bucket_len < LUKS2_WORD_MAX_LEN && wl >= bucket_len + 1u) {
++                for (size_t k = 0u; k <= bucket_len; k++) {
++                    if (((remove_sym(code, k) ^ pat) & mask) == 0u) {
++                        fuzzy = true;
++                        break;
++                    }
++                }
++            }
++
++            if (fuzzy) {
++                struct luks2_word_match m = {
++                    .word_id = id,
++                    .score = (wl == bucket_len) ? 2u : 3u,
++                    .wlen = wl
 +                };
 +                insert_sorted(out, &count, max_out, m);
 +            }
@@ -5894,7 +6255,6 @@ index 00000000..ff01cc58
 +        in[64 + i] = (uint8_t)(shuffle_idx >> (i * 8));
 +    luks2_blake2b(in, sizeof(in), h, 64u);
 +
-+    /* Extract 11-bit unbiased indices (2048 = 2^11) */
 +    for (size_t i = 0; i < count && i < 32u; i++) {
 +        uint16_t v = (uint16_t)((uint16_t)h[i * 2u] |
 +                                ((uint16_t)h[i * 2u + 1u] << 8));
