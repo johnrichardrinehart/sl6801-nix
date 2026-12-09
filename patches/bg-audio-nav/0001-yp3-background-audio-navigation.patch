@@ -1,0 +1,104 @@
+diff -ruN a/apps/keymaps/keymap-yp3.c b/apps/keymaps/keymap-yp3.c
+--- a/apps/keymaps/keymap-yp3.c	2026-12-09 17:00:00.000000000 -0500
++++ b/apps/keymaps/keymap-yp3.c	2026-12-09 17:00:00.000000000 -0500
+@@ -1,9 +1,10 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /* YP3 keys: Up ("M"), Down, Left, Right, centre (Select). On every screen:
+  * Left back / Right in, Up/Down move (volume on playing screens), Select the
+- * main action, hold Select the screen's menu, hold Up a second action where
+- * Up does not scroll, Up+Left home (main menu, or cancel on prompts), hold
+- * Left back where Left already acts. */
++ * main action, hold Select the screen's menu, hold Up ("M") leaves Now Playing
++ * or FM to the main menu while playback continues in the background, hold Left
++ * or Up+Left goes home (main menu, or cancel on prompts), Up+Right stops on
++ * playing screens or jumps back to Now Playing from lists. */
+ #include "config.h"
+ #include "action.h"
+ #include "button.h"
+@@ -19,12 +20,16 @@
+     { ACTION_STD_CONTEXT, BUTTON_SELECT|BUTTON_REPEAT, BUTTON_SELECT },
+     LAST_ITEM_IN_LIST
+ };
+-/* Browser, lists and menus: Up+Left goes home (main menu). */
++/* Browser, lists and menus: hold Left or Up+Left goes home (main menu),
++ * Up+Right jumps back to Now Playing / FM. */
+ static const struct button_mapping lists[] = {
++    { ACTION_STD_MENU, BUTTON_LEFT|BUTTON_REPEAT, BUTTON_LEFT },
+     { ACTION_STD_MENU, BUTTON_UP|BUTTON_LEFT, BUTTON_NONE },
++    { ACTION_TREE_WPS, BUTTON_UP|BUTTON_RIGHT, BUTTON_NONE },
+     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
+ };
+-/* Now Playing: Up acts on release so that holding it can stop. */
++/* Now Playing: Up acts on release so holding it ("M") returns to the main menu
++ * while music keeps playing in the background; Up+Left browses; Up+Right stops. */
+ static const struct button_mapping wps[] = {
+     { ACTION_WPS_PLAY, BUTTON_SELECT|BUTTON_REL, BUTTON_SELECT },
+     { ACTION_WPS_CONTEXT, BUTTON_SELECT|BUTTON_REPEAT, BUTTON_SELECT },
+@@ -36,10 +41,11 @@
+     { ACTION_WPS_STOPSEEK, BUTTON_RIGHT|BUTTON_REL,
+                            BUTTON_RIGHT|BUTTON_REPEAT },
+     { ACTION_WPS_VOLUP, BUTTON_UP|BUTTON_REL, BUTTON_UP },
+-    { ACTION_WPS_STOP, BUTTON_UP|BUTTON_REPEAT, BUTTON_UP },
++    { ACTION_WPS_MENU, BUTTON_UP|BUTTON_REPEAT, BUTTON_UP },
+     { ACTION_WPS_VOLDOWN, BUTTON_DOWN, BUTTON_NONE },
+     { ACTION_WPS_VOLDOWN, BUTTON_DOWN|BUTTON_REPEAT, BUTTON_NONE },
+-    { ACTION_WPS_MENU, BUTTON_UP|BUTTON_LEFT, BUTTON_NONE },
++    { ACTION_WPS_BROWSE, BUTTON_UP|BUTTON_LEFT, BUTTON_NONE },
++    { ACTION_WPS_STOP, BUTTON_UP|BUTTON_RIGHT, BUTTON_NONE },
+     LAST_ITEM_IN_LIST
+ };
+ /* Option values: Up/Down change it. */
+@@ -93,7 +99,8 @@
+     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_STD)
+ };
+ #if CONFIG_TUNER
+-/* FM radio works like Now Playing; leaving keeps the radio playing. */
++/* FM radio works like Now Playing; hold Up ("M") or Up+Left leaves while
++ * keeping the radio playing; Up+Right stops the radio. */
+ static const struct button_mapping fm[] = {
+     { ACTION_FM_PLAY, BUTTON_SELECT|BUTTON_REL, BUTTON_SELECT },
+     { ACTION_FM_MENU, BUTTON_SELECT|BUTTON_REPEAT, BUTTON_SELECT },
+@@ -102,10 +109,11 @@
+     { ACTION_STD_PREVREPEAT, BUTTON_LEFT|BUTTON_REPEAT, BUTTON_NONE },
+     { ACTION_STD_NEXTREPEAT, BUTTON_RIGHT|BUTTON_REPEAT, BUTTON_NONE },
+     { ACTION_SETTINGS_INC, BUTTON_UP|BUTTON_REL, BUTTON_UP },
+-    { ACTION_FM_STOP, BUTTON_UP|BUTTON_REPEAT, BUTTON_UP },
++    { ACTION_FM_EXIT, BUTTON_UP|BUTTON_REPEAT, BUTTON_UP },
+     { ACTION_SETTINGS_DEC, BUTTON_DOWN, BUTTON_NONE },
+     { ACTION_SETTINGS_DECREPEAT, BUTTON_DOWN|BUTTON_REPEAT, BUTTON_NONE },
+     { ACTION_FM_EXIT, BUTTON_UP|BUTTON_LEFT, BUTTON_NONE },
++    { ACTION_FM_STOP, BUTTON_UP|BUTTON_RIGHT, BUTTON_NONE },
+     LAST_ITEM_IN_LIST
+ };
+ #endif
+diff -ruN a/apps/onplay.c b/apps/onplay.c
+--- a/apps/onplay.c	2026-12-09 17:00:00.000000000 -0500
++++ b/apps/onplay.c	2026-12-09 17:00:00.000000000 -0500
+@@ -1247,6 +1247,17 @@
+                                const struct menu_item_ex *this_item,
+                                struct gui_synclist *this_list);
+ 
++#if CONFIG_KEYPAD == YP3_PAD
++static int wps_stop_playback(void)
++{
++    bookmark_autobookmark(true);
++    audio_stop();
++    onplay_result = ONPLAY_MAINMENU;
++    return 0;
++}
++MENUITEM_FUNCTION(wps_stop_playback_item, 0, ID2P(LANG_STOP_PLAYBACK),
++                  wps_stop_playback, NULL, Icon_NOICON);
++#endif
+ /* used when onplay() is called in the CONTEXT_WPS context */
+ MAKE_ONPLAYMENU( wps_onplay_menu, ID2P(LANG_ONPLAY_MENU_TITLE),
+            onplaymenu_callback, Icon_Audio,
+@@ -1264,6 +1275,9 @@
+            &context_item_2,
+            &context_item_3,
+            &context_item_4,
++#if CONFIG_KEYPAD == YP3_PAD
++           &wps_stop_playback_item,
++#endif
+          );
+ 
+ int sort_playlists_callback(int action,

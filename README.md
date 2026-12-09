@@ -38,6 +38,13 @@ nix run .#deploy-yp3 -- --boot-only   # reboot a player stuck in ROM USB mode (3
 
 The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, flashes changed 4 KiB sectors via the `svc.bin` ROM service payload (working in both direct and watchdog-return ROM states), verifies firmware and bootloader sector CRC-32 checksums before reboot, and supports plain FAT32 and LUKS2 SD cards. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
 
+## Background audio navigation
+
+- On the Now Playing (WPS) or FM Radio screen, hold **Up (`M`)** to return to the Main Menu while audio continues in the background.
+- Press **Up + Left** on Now Playing to jump directly to the File Browser or Database while audio plays.
+- In menus and browsers, hold **Left** (or press **Up + Left**) to return to the Main Menu, and press **Up + Right** to jump back to Now Playing.
+- To stop playback completely, press **Up + Right** on Now Playing or hold **Select** and choose **Stop Playback**.
+
 ## Typed Rockbox configuration
 
 All 206 non-resume YP3 Rockbox settings are exposed as a typed Nix module system (`lib.evalModules`) under `flake.lib`:
