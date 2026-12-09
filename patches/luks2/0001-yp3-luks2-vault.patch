@@ -1,5 +1,19 @@
+diff --git a/apps/SOURCES b/apps/SOURCES
+index af692315..5a450761 100644
+--- a/apps/SOURCES
++++ b/apps/SOURCES
+@@ -19,6 +19,9 @@ main.c
+ #ifdef HAVE_SHARED_CODEC_PLUGIN_BUFFER
+ module_arena.c
+ #endif
++#ifdef HAVE_YP3_LUKS2
++yp3_vault.c
++#endif
+ #ifdef HAVE_DEVLOG
+ dev_shell.c
+ #endif
 diff --git a/apps/main.c b/apps/main.c
-index 1dcc992d..7ea45ed6 100644
+index 1dcc992d..463e808e 100644
 --- a/apps/main.c
 +++ b/apps/main.c
 @@ -409,8 +409,12 @@ static void init_tagcache(void)
@@ -16,50 +30,7 @@ index 1dcc992d..7ea45ed6 100644
      }
      tagtree_init();
  
-@@ -507,6 +511,9 @@ static void init(void)
- 
- #else /* ! (CONFIG_PLATFORM & PLATFORM_HOSTED) */
- 
-+#ifdef HAVE_YP3_LUKS2
-+#include "luks2-yp3.h"
-+#endif
- #include "errno.h"
- 
- static void init(void) INIT_ATTR;
-@@ -674,6 +681,32 @@ static void init(void)
-     }
- #endif
- 
-+#ifdef HAVE_YP3_LUKS2
-+    while (yp3_luks_boot() == YP3_LUKS_BOOT_USB)
-+    {
-+        lcd_clear_display();
-+        lcd_puts(0, 1, "LUKS2 RAW USB MODE");
-+        lcd_puts(0, 3, "Connect USB cable to");
-+        lcd_puts(0, 4, "mount via cryptsetup");
-+        lcd_puts(0, 7, "Press Left to return");
-+        lcd_update();
-+        button_clear_queue();
-+        usb_start_monitoring();
-+        for (;;) {
-+            long btn = button_get_w_tmo(HZ / 10);
-+            if (btn == SYS_USB_CONNECTED) {
-+                gui_usb_screen_run(true, button_get_data());
-+                break;
-+            }
-+            if (btn == SYS_POWEROFF)
-+                power_off();
-+            if (!(btn & SYS_EVENT) && (btn & BUTTON_LEFT) && !(btn & BUTTON_REL))
-+                break;
-+        }
-+        usb_stop_monitoring();
-+    }
-+#endif
-+
-     if (!mounted)
-     {
-         CHART(">disk_mount_all");
-@@ -822,9 +855,6 @@ static void init(void)
+@@ -822,9 +826,6 @@ static void init(void)
      wifi_init();
  #endif
  
@@ -69,7 +40,7 @@ index 1dcc992d..7ea45ed6 100644
  #if CONFIG_CHARGING
      car_adapter_mode_init();
  #endif
-@@ -845,6 +875,9 @@ static void init(void)
+@@ -845,6 +846,9 @@ static void init(void)
      CHART("<settings_apply_skins");
      settings_apply_skins();
      CHART(">settings_apply_skins");
@@ -79,135 +50,119 @@ index 1dcc992d..7ea45ed6 100644
  }
  
  #ifdef CPU_PP
-diff --git a/firmware/SOURCES b/firmware/SOURCES
-index 785b2ace..4680678e 100644
---- a/firmware/SOURCES
-+++ b/firmware/SOURCES
-@@ -2062,6 +2062,12 @@ target/arm/sl6801/yp3/fault-yp3.c
- target/arm/sl6801/yp3/lcd-yp3.c
- target/arm/sl6801/yp3/backlight-yp3.c
- target/arm/sl6801/yp3/sd-yp3.c
-+#ifdef HAVE_YP3_LUKS2
-+target/arm/sl6801/yp3/luks2_crypto.c
-+target/arm/sl6801/yp3/luks2_format.c
-+target/arm/sl6801/yp3/luks2_words.c
-+target/arm/sl6801/yp3/luks2-yp3.c
-+#endif
- target/arm/sl6801/yp3/audiohw-yp3.c
- target/arm/sl6801/yp3/pcm-yp3.c
- target/arm/sl6801/yp3/adc-yp3.c
-diff --git a/firmware/common/fat.c b/firmware/common/fat.c
-index 3953f46b..d7280bda 100644
---- a/firmware/common/fat.c
-+++ b/firmware/common/fat.c
-@@ -36,6 +36,9 @@
- #include "panic.h"
+diff --git a/apps/menus/main_menu.c b/apps/menus/main_menu.c
+index 274a4c84..3fef1dcc 100644
+--- a/apps/menus/main_menu.c
++++ b/apps/menus/main_menu.c
+@@ -194,7 +194,7 @@ static int refresh_data(struct info_data *info)
+                 special = 1;
+             }
+ #endif
+-#if defined(HAVE_MULTIVOLUME) && (defined(HAVE_HOTSWAP) || defined(HAVE_DIRCACHE) || defined(HAVE_BOOTDATA)) // Is this #ifdef necessary?
++#ifdef HAVE_MULTIVOLUME
+             if (volume_partition(i) == -1)
+ #endif
+ 	    {
+diff --git a/apps/root_menu.c b/apps/root_menu.c
+index 706dd5db..45bc2d54 100644
+--- a/apps/root_menu.c
++++ b/apps/root_menu.c
+@@ -73,6 +73,9 @@
+ #include "language.h"
+ #include "plugin.h"
  #include "disk.h"
- #include "kernel.h"
-+#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
-+#include "core_alloc.h"
-+#endif
- /*#define LOGF_ENABLE*/
- #include "logf.h"
- 
-@@ -1155,6 +1158,57 @@ static void fat_recalc_free_internal32(struct bpb *fat_bpb)
- {
-     unsigned long free = 0;
- 
-+#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
-+    /* Batch FAT32 free-cluster recount in 32-sector (16 KiB) bursts when
-+     * FSInfo.freecount is unset (0xffffffff), avoiding thousands of
-+     * single-sector SD + AES-XTS transfers on large cards. */
-+    if (LOG_SECTOR_SIZE(fat_bpb) == 512)
-+    {
-+        dc_commit_all(IF_MV(fat_bpb->volume));
-+        int h = core_alloc_ex(32 * 512, &buflib_ops_locked);
-+        if (h > 0)
-+        {
-+            uint32_t *buf = core_get_data(h);
-+            for (unsigned long i = 0; i < fat_bpb->fatsize; )
-+            {
-+                unsigned long n = fat_bpb->fatsize - i;
-+                if (n > 32)
-+                    n = 32;
-+#ifdef HAVE_FS_SCAN_YIELD
-+                yield();
-+#endif
-+                if (storage_read_sectors(IF_MD(fat_bpb->drive,)
-+                                         fat_bpb->startsector + fat_bpb->fatrgnstart + i,
-+                                         n, buf) < 0)
-+                    break;
-+
-+                for (unsigned long s = 0; s < n; s++)
-+                {
-+                    uint32_t *sec = buf + s * CLUSTERS_PER_FAT_SECTOR;
-+                    unsigned long base = (i + s) * CLUSTERS_PER_FAT_SECTOR;
-+                    for (unsigned long j = 0; j < CLUSTERS_PER_FAT_SECTOR; j++)
-+                    {
-+                        unsigned long c = base + j;
-+                        if (c < 2 || c > fat_bpb->dataclusters + 1)
-+                            continue;
-+                        if (letoh32(sec[j]) & 0x0fffffff)
-+                            continue;
-+                        free++;
-+                        if (fat_bpb->fsinfo.nextfree == 0xffffffff)
-+                            fat_bpb->fsinfo.nextfree = c;
-+                    }
-+                }
-+                i += n;
-+            }
-+            core_free(h);
-+            fat_bpb->fsinfo.freecount = free;
-+            update_fsinfo32(fat_bpb);
-+            dc_commit_all(IF_MV(fat_bpb->volume));
-+            return;
-+        }
-+    }
-+#endif
-+
-     for (unsigned long i = 0; i < fat_bpb->fatsize; i++)
-     {
- #ifdef HAVE_FS_SCAN_YIELD
-diff --git a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
-index d43aa9ed..1e1c87aa 100644
---- a/firmware/export/config/yp3.h
-+++ b/firmware/export/config/yp3.h
-@@ -175,6 +175,9 @@
-  * ROM's float encoder (HAVE_BLUETOOTH_SBC_ENCODER, bt-sbc-yp3.c) needs no
-  * SRAM but 53%, too much next to a codec. */
- #define CONFIG_STORAGE STORAGE_SD
-+#ifndef SIMULATOR
-+#define HAVE_YP3_LUKS2
-+#endif
- #define HAVE_FLASH_STORAGE
- #define HAVE_FAT16SUPPORT
- #define HAVE_SEMAPHORE_OBJECTS
-diff --git a/firmware/export/usb.h b/firmware/export/usb.h
-index de48c890..5e17ff32 100644
---- a/firmware/export/usb.h
-+++ b/firmware/export/usb.h
-@@ -190,6 +190,9 @@ void usb_attach(void);
- /* enable usb detection monitoring; before this function is called, all usb
-  * detection changes are ignored */
- void usb_start_monitoring(void) INIT_ATTR;
 +#ifdef HAVE_YP3_LUKS2
-+void usb_stop_monitoring(void) INIT_ATTR;
++#include "luks2-yp3.h"
 +#endif
- void usb_close(void);
- /* acknowledge usb connection, typically with SYS_USB_CONNECTED_ACK */
- void usb_acknowledge(long id, intptr_t seqnum);
-diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
+ 
+ struct root_items {
+     int (*function)(void* param);
+@@ -477,6 +480,14 @@ static int playlist_view(void * param)
+     return GO_TO_PREVIOUS;
+ }
+ 
++#ifdef HAVE_YP3_LUKS2
++static int vaultscrn(void* param)
++{
++    (void)param;
++    return yp3_vault_screen();
++}
++#endif
++
+ static int load_bmarks(void* param)
+ {
+     (void)param;
+@@ -522,6 +533,9 @@ static const struct root_items items[] = {
+     [GO_TO_PLAYLIST_VIEWER] = { playlist_view, NULL, &playlist_options },
+     [GO_TO_SYSTEM_SCREEN] = { miscscrn, &info_menu, &system_menu },
+     [GO_TO_SHORTCUTMENU] = { do_shortcut_menu, NULL, NULL },
++#ifdef HAVE_YP3_LUKS2
++    [GO_TO_VAULT] = { vaultscrn, NULL, NULL },
++#endif
+ 
+ };
+ #define NUM_ITEMS (int)(sizeof(items)/sizeof(*items))
+@@ -552,6 +566,20 @@ MENUITEM_RETURNVALUE(db_browser, ID2P(LANG_TAGCACHE), GO_TO_DBBROWSER,
+ #endif
+ MENUITEM_RETURNVALUE(rocks_browser, ID2P(LANG_PLUGINS), GO_TO_BROWSEPLUGINS,
+                         NULL, Icon_Plugin);
++#ifdef HAVE_YP3_LUKS2
++static char *get_vault_item_name(int selected_item, void *data,
++                                 char *buffer, size_t buffer_len)
++{
++    (void)selected_item;
++    (void)data;
++    snprintf(buffer, buffer_len, "%s",
++             yp3_vault_is_unlocked() ? "Vault (Unlocked)" : "Vault");
++    return buffer;
++}
++MENUITEM_RETURNVALUE_DYNTEXT(vault_item, GO_TO_VAULT, NULL,
++                             get_vault_item_name, NULL, NULL,
++                             Icon_Folder);
++#endif
+ 
+ static char *get_wps_item_name(int selected_item, void * data,
+                                char *buffer, size_t buffer_len)
+@@ -614,6 +642,9 @@ static struct menu_table menu_table[] = {
+ #endif
+     { "playlists", &playlists },
+     { "plugins", &rocks_browser },
++#ifdef HAVE_YP3_LUKS2
++    { "vault", &vault_item },
++#endif
+     { "system_menu", &system_menu_ },
+     { "shortcuts", &shortcut_menu },
+ #ifdef HAVE_SELECT_POWER_KEY
+diff --git a/apps/root_menu.h b/apps/root_menu.h
+index 4c4a8146..38274221 100644
+--- a/apps/root_menu.h
++++ b/apps/root_menu.h
+@@ -63,7 +63,10 @@ enum {
+     GO_TO_PLAYLISTS_SCREEN,
+     GO_TO_PLAYLIST_VIEWER,
+     GO_TO_SYSTEM_SCREEN,
+-    GO_TO_SHORTCUTMENU
++    GO_TO_SHORTCUTMENU,
++#ifdef HAVE_YP3_LUKS2
++    GO_TO_VAULT
++#endif
+ };
+ #ifndef PLUGIN
+ extern struct menu_item_ex root_menu_;
+diff --git a/apps/yp3_vault.c b/apps/yp3_vault.c
 new file mode 100644
-index 00000000..df584d8c
+index 00000000..45dd83ba
 --- /dev/null
-+++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
-@@ -0,0 +1,1595 @@
++++ b/apps/yp3_vault.c
+@@ -0,0 +1,2286 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
-+ * SL6801 (YP3) LUKS2 full-disk encryption boot unlock, stealth decoy + knock
-+ * gate, BIP-39 bit-parallel fuzzy 4-bucket trie word passphrase picker,
-+ * empty-FAT32 on-device bootstrap with tap-to-shuffle generation, and USB raw
-+ * passthrough.
++ * SL6801 (YP3) userspace LUKS2 Vault app.
++ *
++ * Mounts an encrypted LUKS2 secondary SD partition on demand as /<Vault1>
++ * without full-disk encryption at boot. Reuses the IRAM-accelerated LUKS2
++ * Argon2id + AES-128-XTS core, BIP-39 7-word fuzzy 4-bucket trie picker,
++ * tap-to-shuffle generator, and optional decoy/knock gate.
 + */
 +#include <stdbool.h>
 +#include <stdint.h>
@@ -220,13 +175,27 @@ index 00000000..df584d8c
 +#include "button.h"
 +#include "button-target.h"
 +#include "lcd.h"
++#include "font.h"
 +#include "backlight.h"
 +#include "power.h"
 +#include "powermgmt.h"
 +#include "core_alloc.h"
-+#include "sdmmc.h"
-+#include "adc-yp3.h"
-+#include "mmio-sl6801.h"
++#include "disk.h"
++#include "mv.h"
++#include "pathfuncs.h"
++#include "audio.h"
++#include "playback.h"
++#include "codec_thread.h"
++#include "module_arena.h"
++#include "settings.h"
++#include "root_menu.h"
++#include "action.h"
++#include "list.h"
++#include "splash.h"
++#include "yesno.h"
++#include "viewport.h"
++#include "misc.h"
++#include "icons.h"
 +
 +#include "luks2_crypto.h"
 +#include "luks2_format.h"
@@ -236,110 +205,15 @@ index 00000000..df584d8c
 +extern unsigned char pluginbuf[];
 +
 +/* ------------------------------------------------------------------ */
-+/* Runtime XTS state (~420 bytes permanent BSS)                        */
++/* Partition-relative raw SD I/O and active XTS I/O adapters           */
 +
-+static struct luks2_xts_ctx luks_xts;
-+static bool luks_active;
-+static bool luks_raw_usb;
-+static bool luks_locked;
-+static uint64_t luks_data_lba;
-+static uint64_t luks_iv_tweak;
-+static char luks_uuid[40];
++struct vault_part_ctx {
++    uint64_t start_lba;
++    uint64_t sectors;
++};
 +
-+/* ------------------------------------------------------------------ */
-+/* Hot-path hooks called by sd-yp3.c                                   */
-+
-+LUKS2_ICODE uint64_t yp3_luks_data_lba(void)
-+{
-+    if (luks_active && !luks_raw_usb)
-+        return luks_data_lba;
-+    return 0u;
-+}
-+
-+LUKS2_ICODE void yp3_luks_crypt_sector(uint64_t logical_lba,
-+                                       const uint8_t *in512, uint8_t *out512,
-+                                       bool encrypt)
-+{
-+    luks2_xts_crypt_sector(&luks_xts, logical_lba + luks_iv_tweak,
-+                           in512, out512, encrypt);
-+}
-+
-+bool yp3_luks_is_locked(void)
-+{
-+    return luks_locked;
-+}
-+
-+static void install_luks_key(const struct luks2_unlock_result *res)
-+{
-+    luks2_xts_set_key(&luks_xts, res->master_key);
-+    luks_data_lba = res->data_offset_lba;
-+    luks_iv_tweak = res->iv_tweak_base;
-+    memcpy(luks_uuid, res->uuid, sizeof(luks_uuid));
-+    luks_raw_usb = false;
-+    luks_locked = false;
-+    luks_active = true;
-+
-+    uint32_t total = yp3_sd_total_sectors();
-+    if (total > luks_data_lba)
-+        yp3_sd_update_numblocks((uint32_t)(total - luks_data_lba));
-+}
-+
-+static void clear_luks_key(void)
-+{
-+    luks_active = false;
-+    luks_data_lba = 0;
-+    luks_iv_tweak = 0;
-+    luks2_memzero(&luks_xts, sizeof(luks_xts));
-+    luks2_memzero(luks_uuid, sizeof(luks_uuid));
-+    yp3_sd_update_numblocks(yp3_sd_total_sectors());
-+}
-+
-+void yp3_luks_set_raw_mode(bool raw_usb)
-+{
-+    if (raw_usb) {
-+        luks_raw_usb = true;
-+        yp3_sd_update_numblocks(yp3_sd_total_sectors());
-+        return;
-+    }
-+
-+    if (luks_locked) {
-+        luks_raw_usb = false;
-+        return;
-+    }
-+
-+    uint8_t sec0[512];
-+    if (yp3_sd_raw_read(0u, 1u, sec0) != 0) {
-+        luks_raw_usb = false;
-+        return;
-+    }
-+
-+    bool now_luks = luks2_is_magic_sector(sec0);
-+    if (luks_active) {
-+        if (!now_luks) {
-+            clear_luks_key();
-+            luks_raw_usb = false;
-+            return;
-+        }
-+        if (memcmp(sec0 + 168u, luks_uuid, 36u) != 0) {
-+            clear_luks_key();
-+            system_reboot();
-+        }
-+        luks_raw_usb = false;
-+        uint32_t total = yp3_sd_total_sectors();
-+        if (total > luks_data_lba)
-+            yp3_sd_update_numblocks((uint32_t)(total - luks_data_lba));
-+    } else if (now_luks) {
-+        system_reboot();
-+    } else {
-+        luks_raw_usb = false;
-+    }
-+}
-+
-+/* ------------------------------------------------------------------ */
-+/* Block I/O adapters                                                  */
-+
-+static int raw_sd_io(void *ctx, uint64_t lba, uint32_t count,
-+                     void *buf, bool write)
++static int whole_disk_raw_io(void *ctx, uint64_t lba, uint32_t count,
++                             void *buf, bool write)
 +{
 +    (void)ctx;
 +    if (lba > 0xffffffffULL)
@@ -349,19 +223,33 @@ index 00000000..df584d8c
 +    return yp3_sd_raw_read((uint32_t)lba, count, buf);
 +}
 +
++static int part_raw_sd_io(void *ctx, uint64_t lba, uint32_t count,
++                          void *buf, bool write)
++{
++    const struct vault_part_ctx *pc = (const struct vault_part_ctx *)ctx;
++    if (!pc || count == 0u || lba >= pc->sectors || count > pc->sectors - lba)
++        return -1;
++    uint64_t phys = pc->start_lba + lba;
++    if (phys + count - 1u > 0xffffffffULL)
++        return -1;
++    if (write)
++        return yp3_sd_raw_write((uint32_t)phys, count, buf);
++    return yp3_sd_raw_read((uint32_t)phys, count, buf);
++}
++
 +static int active_xts_sd_io(void *ctx, uint64_t lba, uint32_t count,
 +                            void *buf, bool write)
 +{
-+    (void)ctx;
-+    uint8_t *p = (uint8_t *)buf;
-+    if (count == 0u)
-+        return 0;
-+    if (luks_data_lba + lba + count - 1u > 0xffffffffULL)
++    const struct yp3_vault_state *st = (const struct yp3_vault_state *)ctx;
++    if (!st || !st->active || count == 0u)
++        return -1;
++    uint64_t logical_max = st->data_phys_end - st->data_phys_start;
++    if (lba >= logical_max || count > logical_max - lba)
 +        return -1;
 +
++    uint8_t *p = (uint8_t *)buf;
 +    if (write) {
-+        /* Batch up to 32 sectors (16 KiB = DMA_MAX_BLOCKS) into aligned pluginbuf
-+         * so SD writes use multi-block CMD25 DMA instead of single-sector CMD24. */
++        /* Batch up to 32 sectors (16 KiB) in aligned lower pluginbuf. */
 +        uint8_t *cipher = (uint8_t *)(((uintptr_t)pluginbuf + 3u) & ~(uintptr_t)3u);
 +        const uint32_t max_batch = 32u;
 +        uint32_t done = 0u;
@@ -374,7 +262,7 @@ index 00000000..df584d8c
 +                                      p + (size_t)(done + j) * 512u,
 +                                      cipher + (size_t)j * 512u, true);
 +            }
-+            uint32_t phys = (uint32_t)(luks_data_lba + lba + done);
++            uint32_t phys = (uint32_t)(st->data_phys_start + lba + done);
 +            if (yp3_sd_raw_write(phys, n, cipher) != 0)
 +                return -1;
 +            done += n;
@@ -383,9 +271,9 @@ index 00000000..df584d8c
 +    }
 +
 +    uint8_t tmp[512];
-+    for (uint32_t i = 0; i < count; i++) {
-+        uint64_t phys = luks_data_lba + lba + i;
-+        if (yp3_sd_raw_read((uint32_t)phys, 1u, tmp) != 0)
++    for (uint32_t i = 0u; i < count; i++) {
++        uint32_t phys = (uint32_t)(st->data_phys_start + lba + i);
++        if (yp3_sd_raw_read(phys, 1u, tmp) != 0)
 +            return -1;
 +        yp3_luks_crypt_sector(lba + i, tmp, p + (size_t)i * 512u, false);
 +    }
@@ -393,14 +281,46 @@ index 00000000..df584d8c
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Split boot-time SRAM borrow for 256 KiB Argon2id                    */
++/* Module arena & split Argon2id SRAM borrow                           */
 +
-+struct boot_argon_alloc {
++static bool vault_acquire_arena(void)
++{
++#ifdef HAVE_RECORDING
++    if (audio_recording_ready()) {
++        splash(HZ * 2, "Stop recording first");
++        return false;
++    }
++#endif
++    if (audio_status() != 0 || module_arena_codec_active()) {
++        if (!yesno_pop("Stop playback to access Vault?"))
++            return false;
++    }
++    if (!module_arena_request_plugin()) {
++        splash(HZ * 2, "Audio arena busy");
++        return false;
++    }
++    audio_hard_stop();
++    codec_unload();
++    if (!module_arena_acquire_plugin()) {
++        module_arena_release_plugin();
++        splash(HZ * 2, "Audio arena busy");
++        return false;
++    }
++    return true;
++}
++
++static void vault_release_arena(void)
++{
++    luks2_memzero(pluginbuf, PLUGIN_BUFFER_SIZE);
++    module_arena_release_plugin();
++}
++
++struct vault_argon_alloc {
 +    int core_handle;
 +    struct luks2_argon2_mem mem;
 +};
 +
-+static bool alloc_boot_argon_mem(struct boot_argon_alloc *ba, uint32_t need_blocks)
++static bool alloc_vault_argon_mem(struct vault_argon_alloc *ba, uint32_t need_blocks)
 +{
 +    memset(ba, 0, sizeof(*ba));
 +    ba->core_handle = -1;
@@ -438,7 +358,7 @@ index 00000000..df584d8c
 +    return (ba->mem.region_a_blocks + ba->mem.region_b_blocks) >= need_blocks;
 +}
 +
-+static void free_boot_argon_mem(struct boot_argon_alloc *ba)
++static void free_vault_argon_mem(struct vault_argon_alloc *ba)
 +{
 +    if (ba->mem.region_a && ba->mem.region_a_blocks)
 +        luks2_memzero(ba->mem.region_a, (size_t)ba->mem.region_a_blocks * 1024u);
@@ -452,7 +372,7 @@ index 00000000..df584d8c
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Hardware entropy accumulator (1 us timer + ADC + CID + SRAM)        */
++/* Entropy pool wrapper                                                */
 +
 +struct entropy_pool {
 +    struct luks2_blake2b_ctx b2b;
@@ -463,61 +383,77 @@ index 00000000..df584d8c
 +{
 +    memset(ep, 0, sizeof(*ep));
 +    luks2_blake2b_init(&ep->b2b, 64u);
-+
-+    uint64_t now = 0;
-+    sl6801_counter64(&now);
-+    luks2_blake2b_update(&ep->b2b, &now, sizeof(now));
-+
-+    tCardInfo *ci = card_get_info_target(0);
-+    if (ci)
-+        luks2_blake2b_update(&ep->b2b, ci->cid, sizeof(ci->cid));
-+
-+    luks2_blake2b_update(&ep->b2b, pluginbuf, 2048u);
-+
-+    for (int i = 0; i < 64; i++) {
-+        uint32_t sample = REG(ADC_KEY_SAMPLE);
-+        sl6801_counter64(&now);
-+        uint32_t pair[2] = { sample, (uint32_t)now };
-+        luks2_blake2b_update(&ep->b2b, pair, sizeof(pair));
-+        sl6801_udelay(50u);
-+    }
++    yp3_luks_hw_entropy_seed(&ep->b2b, pluginbuf, 2048u);
 +}
 +
 +static void entropy_add_event(struct entropy_pool *ep, long btn_ev)
 +{
 +    if (!ep)
 +        return;
-+    uint64_t now = 0;
-+    sl6801_counter64(&now);
-+    uint32_t rec[4] = {
-+        (uint32_t)now,
-+        (uint32_t)(now >> 32),
-+        REG(ADC_KEY_SAMPLE),
-+        (uint32_t)btn_ev
-+    };
-+    luks2_blake2b_update(&ep->b2b, rec, sizeof(rec));
++    yp3_luks_hw_entropy_event(&ep->b2b, btn_ev);
 +    ep->edges++;
 +}
 +
 +static void entropy_snapshot(const struct entropy_pool *ep, uint8_t seed64[64])
 +{
 +    struct luks2_blake2b_ctx copy = ep->b2b;
-+    uint64_t now = 0;
-+    sl6801_counter64(&now);
-+    luks2_blake2b_update(&copy, &now, sizeof(now));
++    yp3_luks_hw_entropy_event(&copy, 0);
 +    luks2_blake2b_final(&copy, seed64);
 +}
 +
 +static void entropy_finish(struct entropy_pool *ep, uint8_t seed64[64])
 +{
-+    uint64_t now = 0;
-+    sl6801_counter64(&now);
-+    luks2_blake2b_update(&ep->b2b, &now, sizeof(now));
++    yp3_luks_hw_entropy_event(&ep->b2b, 0);
 +    luks2_blake2b_final(&ep->b2b, seed64);
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* LCD helpers (128x160, FONT_SYSFIXED 6x8 = 21 cols x 20 rows)        */
++/* Fullscreen FONT_SYSFIXED UI lifecycle & LCD helpers                 */
++
++static void vault_ui_enter(void)
++{
++    viewportmanager_theme_enable(SCREEN_MAIN, false, NULL);
++    lcd_set_viewport(NULL);
++    lcd_setfont(FONT_SYSFIXED);
++    lcd_set_drawmode(DRMODE_SOLID);
++#ifdef HAVE_LCD_COLOR
++    lcd_set_foreground(LCD_WHITE);
++    lcd_set_background(LCD_BLACK);
++#endif
++    lcd_clear_display();
++    lcd_update();
++}
++
++static void vault_ui_leave(void)
++{
++#ifdef HAVE_LCD_COLOR
++    lcd_set_foreground(global_settings.fg_color);
++    lcd_set_background(global_settings.bg_color);
++#endif
++    lcd_setfont(FONT_UI);
++    lcd_set_viewport(NULL);
++    viewportmanager_theme_undo(SCREEN_MAIN, true);
++    button_set_power_hold(true);
++    action_wait_for_release();
++}
++
++static void vault_display_keep_awake(bool enable)
++{
++    if (enable) {
++        backlight_set_timeout(0);
++#if CONFIG_CHARGING
++        backlight_set_timeout_plugged(0);
++#endif
++        backlight_on();
++        reset_poweroff_timer();
++    } else {
++        backlight_set_timeout(global_settings.backlight_timeout);
++#if CONFIG_CHARGING
++        backlight_set_timeout_plugged(global_settings.backlight_timeout_plugged);
++#endif
++    }
++    yield();
++}
 +
 +static void draw_padlock_icon(int x, int y)
 +{
@@ -555,25 +491,11 @@ index 00000000..df584d8c
 +    bool started;
 +};
 +
-+static void luks_display_keep_awake(bool enable)
-+{
-+    int tmo = enable ? 0 : 5;
-+    backlight_set_timeout(tmo);
-+#if CONFIG_CHARGING
-+    backlight_set_timeout_plugged(tmo);
-+#endif
-+    if (enable) {
-+        backlight_on();
-+        reset_poweroff_timer();
-+    }
-+    yield();
-+}
-+
 +static void progress_cb_lcd(void *ctx, uint32_t done, uint32_t total)
 +{
 +    struct progress_ui_ctx *p = (struct progress_ui_ctx *)ctx;
 +    reset_poweroff_timer();
-+    yield(); /* Keep recovery watchdog heartbeat alive */
++    yield();
 +    if (!p || total == 0u)
 +        return;
 +
@@ -588,7 +510,6 @@ index 00000000..df584d8c
 +    if (pct > 100u)
 +        pct = 100u;
 +
-+    /* Redraw on every 1% step, on 0%/100%, or once per second to tick ETA */
 +    bool tick_due = (now - p->last_draw_tick) >= HZ;
 +    if (done > 0u && done < total && pct == p->last_pct && !tick_due)
 +        return;
@@ -627,11 +548,6 @@ index 00000000..df584d8c
 +
 +/* ------------------------------------------------------------------ */
 +/* Interrupt-backed Rockbox button queue reader                        */
-+/*                                                                     */
-+/* Never drops rapid-fire taps during LCD updates, supports smooth     */
-+/* auto-repeat Backspace on Hold L, and never blocks on release before */
-+/* flipping screens on Hold C (stale repeats from the prior screen are */
-+/* ignored automatically because active == 0 until a fresh press).     */
 +
 +enum ui_key_ev {
 +    UI_NONE = 0,
@@ -641,16 +557,16 @@ index 00000000..df584d8c
 +    UI_TAP_R,
 +    UI_TAP_C,
 +    UI_HOLD_C,
-+    UI_HOLD_L,   /* auto-repeats smoothly while L is held! */
++    UI_HOLD_L,
 +    UI_HOLD_D,
 +    UI_HOLD_U,
-+    UI_PROGRESS  /* hold bar percentage advanced */
++    UI_PROGRESS
 +};
 +
-+#define HOLD_REPEATS_TRIGGER 3u /* ~300ms + 2*150ms = ~600ms */
++#define HOLD_REPEATS_TRIGGER 3u
 +
 +struct btnq_reader {
-+    int active;        /* base BUTTON_* from a fresh press on THIS screen */
++    int active;
 +    uint8_t repeats;
 +    bool hold_fired;
 +};
@@ -674,7 +590,6 @@ index 00000000..df584d8c
 +    bool is_rep = (raw & BUTTON_REPEAT) != 0;
 +
 +    if (!is_rel && !is_rep) {
-+        /* Fresh key press on this screen */
 +        if (base == BUTTON_UP || base == BUTTON_DOWN ||
 +            base == BUTTON_LEFT || base == BUTTON_RIGHT ||
 +            base == BUTTON_SELECT) {
@@ -685,7 +600,6 @@ index 00000000..df584d8c
 +        return UI_NONE;
 +    }
 +
-+    /* Ignore stale repeats/releases carried over from a previous screen */
 +    if (br->active == 0 || base != br->active) {
 +        if (is_rel && base == br->active) {
 +            br->active = 0;
@@ -701,10 +615,8 @@ index 00000000..df584d8c
 +        if (br->repeats < 255u)
 +            br->repeats++;
 +
-+        if (base == BUTTON_LEFT) {
-+            /* Smooth auto-repeat backspace with no loading bar! */
++        if (base == BUTTON_LEFT)
 +            return UI_HOLD_L;
-+        }
 +        if (br->repeats >= HOLD_REPEATS_TRIGGER) {
 +            br->hold_fired = true;
 +            if (base == BUTTON_SELECT) return UI_HOLD_C;
@@ -742,7 +654,7 @@ index 00000000..df584d8c
 +        return 0u;
 +    if (br->active == BUTTON_SELECT)    *lbl = "Submit...";
 +    else if (br->active == BUTTON_DOWN) *lbl = "Clear...";
-+    else if (br->active == BUTTON_UP)   *lbl = "USB / Alt...";
++    else if (br->active == BUTTON_UP)   *lbl = "Mask / View...";
 +    else return 0u;
 +
 +    uint32_t pct = ((uint32_t)br->repeats * 100u) / HOLD_REPEATS_TRIGGER;
@@ -750,7 +662,7 @@ index 00000000..df584d8c
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Stealth Decoy Screen + Silent Knock Gate                            */
++/* Knock Gate (returns false if cancelled via Hold Left)               */
 +
 +static uint8_t btn_base_to_knock(int base)
 +{
@@ -762,13 +674,13 @@ index 00000000..df584d8c
 +    return 0u;
 +}
 +
-+static void wait_for_knock_decoy(const struct luks2_knock_config *knock)
++static bool wait_for_knock_decoy(const struct luks2_knock_config *knock)
 +{
 +    if (!knock || !knock->present || knock->decoy == LUKS2_DECOY_NONE)
-+        return;
++        return true;
 +
 +    button_clear_queue();
-+    button_set_power_hold(true);
++    button_set_power_hold(false);
 +
 +    switch (knock->decoy) {
 +    case LUKS2_DECOY_NOPART:
@@ -782,6 +694,10 @@ index 00000000..df584d8c
 +        break;
 +    case LUKS2_DECOY_LOGO:
 +        backlight_on();
++        lcd_clear_display();
++        draw_header_bar(false, "ROCKBOX");
++        lcd_puts(0, 8, "   Standby...");
++        lcd_update();
 +        break;
 +    case LUKS2_DECOY_BLANK:
 +        lcd_clear_display();
@@ -789,21 +705,45 @@ index 00000000..df584d8c
 +        backlight_off();
 +        break;
 +    default:
-+        return;
++        button_set_power_hold(true);
++        return true;
 +    }
 +
 +    uint8_t history[LUKS2_KNOCK_MAX_LEN];
 +    size_t hist_len = 0u;
++    uint8_t left_repeats = 0u;
 +
 +    for (;;) {
 +        long ev = button_get(true);
 +        if (ev == SYS_POWEROFF) {
 +            luks2_memzero(history, sizeof(history));
-+            power_off();
++            button_set_power_hold(true);
++            sys_poweroff();
++            return false;
 +        }
-+        if (ev & (BUTTON_REL | BUTTON_REPEAT | SYS_EVENT))
++        if (ev == SYS_USB_CONNECTED) {
++            luks2_memzero(history, sizeof(history));
++            button_set_power_hold(true);
++            default_event_handler(ev);
++            return false;
++        }
++        if (ev == (BUTTON_LEFT | BUTTON_REPEAT)) {
++            if (++left_repeats >= HOLD_REPEATS_TRIGGER) {
++                luks2_memzero(history, sizeof(history));
++                backlight_on();
++                button_clear_queue();
++                button_set_power_hold(true);
++                return false;
++            }
 +            continue;
++        }
++        if (ev & (BUTTON_REL | BUTTON_REPEAT | SYS_EVENT)) {
++            if (ev & BUTTON_REL)
++                left_repeats = 0u;
++            continue;
++        }
 +
++        left_repeats = 0u;
 +        uint8_t code = btn_base_to_knock((int)ev);
 +        if (code != 0u) {
 +            if (hist_len < LUKS2_KNOCK_MAX_LEN) {
@@ -816,7 +756,8 @@ index 00000000..df584d8c
 +                luks2_memzero(history, sizeof(history));
 +                backlight_on();
 +                button_clear_queue();
-+                return;
++                button_set_power_hold(true);
++                return true;
 +            }
 +        }
 +    }
@@ -832,12 +773,12 @@ index 00000000..df584d8c
 +
 +enum word_prompt_rc {
 +    WORD_PROMPT_SUBMIT = 0,
-+    WORD_PROMPT_USB    = 1
++    WORD_PROMPT_CANCEL = 1
 +};
 +
 +static enum word_prompt_rc prompt_word_passphrase(const char *title,
 +                                                  const char *status_msg,
-+                                                  bool allow_usb,
++                                                  bool allow_cancel,
 +                                                  size_t target_words,
 +                                                  struct entropy_pool *ep,
 +                                                  char out_pass[MAX_PASS_BYTES],
@@ -846,7 +787,6 @@ index 00000000..df584d8c
 +    uint16_t chosen[MAX_PASS_WORDS];
 +    size_t n_chosen = 0u;
 +
-+    /* Marquee state for chosen words on row 2 */
 +    char chosen_line[MAX_PASS_BYTES + 2u];
 +    size_t chosen_line_len = 0u;
 +    size_t marquee_ofs = 0u;
@@ -878,7 +818,6 @@ index 00000000..df584d8c
 +    for (;;) {
 +        backlight_on();
 +
-+        /* Recompute hyphenated chosen-words string & marquee anchor */
 +        if (search_dirty) {
 +            search_dirty = false;
 +            n_matches = luks2_words_search(prefix, plen, matches,
@@ -886,7 +825,6 @@ index 00000000..df584d8c
 +            cursor = 0u;
 +        }
 +
-+        /* Advance marquee smoothly when chosen string exceeds 21 columns */
 +        if (reveal_words && chosen_line_len > 21u && current_tick >= marquee_next_tick) {
 +            size_t max_ofs = chosen_line_len - 21u;
 +            if (marquee_dir > 0) {
@@ -923,7 +861,6 @@ index 00000000..df584d8c
 +            }
 +            draw_header_bar(true, hdr);
 +
-+            /* Row 2: smooth marquee of ALL chosen words so far */
 +            if (n_chosen > 0u) {
 +                if (reveal_words) {
 +                    char slice[22];
@@ -940,7 +877,6 @@ index 00000000..df584d8c
 +                lcd_puts(0, 2, "T9: 1 tap per letter!");
 +            }
 +
-+            /* Row 4: current tapped buckets */
 +            char pbuf[22];
 +            size_t po = 0u;
 +            for (size_t i = 0; i < plen && po + 2u < sizeof(pbuf); i++) {
@@ -950,13 +886,11 @@ index 00000000..df584d8c
 +                    pbuf[po++] = ' ';
 +            }
 +            pbuf[po] = '\0';
-+            if (plen > 0u) {
++            if (plen > 0u)
 +                lcd_putsf(0, 4, "[%s] (%u)", pbuf, (unsigned)exact_cnt);
-+            } else {
++            else
 +                lcd_puts(0, 4, "U:AE R:FL D:MR L:SZ");
-+            }
 +
-+            /* Rows 6..11: 6 live candidate rows or inline T9 guide */
 +            if (n_matches > 0u) {
 +                size_t win_start = 0u;
 +                if (cursor >= VISIBLE_MATCHES)
@@ -986,9 +920,9 @@ index 00000000..df584d8c
 +            const char *hlbl = "";
 +            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
 +            if (hpct > 0u) {
-+                if (allow_usb && plen == 0u && n_chosen == 0u &&
++                if (allow_cancel && plen == 0u && n_chosen == 0u &&
 +                    br.active == BUTTON_DOWN)
-+                    hlbl = "Power off...";
++                    hlbl = "Cancel...";
 +                lcd_puts(0, 15, hlbl);
 +                draw_progress_bar(132, hpct);
 +            } else if (pick_mode) {
@@ -1008,21 +942,25 @@ index 00000000..df584d8c
 +                    lcd_puts(0, 15, "C:Accept  Hold C:Go");
 +                else
 +                    lcd_puts(0, 15, "C:Scroll  Hold C:Go");
-+                if (allow_usb && plen == 0u && n_chosen == 0u)
-+                    lcd_puts(0, 16, "Hold D:Power off");
++                if (allow_cancel && plen == 0u && n_chosen == 0u)
++                    lcd_puts(0, 16, "Hold D:Cancel");
 +                else
 +                    lcd_puts(0, 16, "Hold L:Back D:Clear");
-+                lcd_puts(0, 17, allow_usb ? "~=fuzzy Hold U:USB"
-+                                          : "~=fuzzy Hold U:Mask");
++                lcd_puts(0, 17, "~=fuzzy Hold U:Mask");
 +                lcd_puts(0, 18, "U:AE R:FL D:MR L:SZ");
 +            }
 +            lcd_update();
 +        }
 +
-+        /* Wait for next button event (or wake every 50 ms for marquee), then
-+         * drain ALL queued events before redrawing -> zero dropped rapid taps! */
 +        long raw = button_get_w_tmo(5);
 +        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                luks2_memzero(chosen, sizeof(chosen));
++                luks2_memzero(chosen_line, sizeof(chosen_line));
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return WORD_PROMPT_CANCEL;
++            }
 +            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
 +            if (ev != UI_NONE) {
 +                need_redraw = true;
@@ -1107,7 +1045,6 @@ index 00000000..df584d8c
 +                            snprintf(msg, sizeof(msg), "No match (Hold L)");
 +                        }
 +                    } else if (ev == UI_HOLD_L) {
-+                        /* Auto-repeat backspace! */
 +                        if (plen > 0u) {
 +                            plen--;
 +                            search_dirty = true;
@@ -1141,20 +1078,13 @@ index 00000000..df584d8c
 +                            chosen_line[0] = '\0';
 +                            chosen_line_len = 0u;
 +                            marquee_ofs = 0u;
-+                        } else if (allow_usb) {
++                        } else if (allow_cancel) {
 +                            luks2_memzero(chosen, sizeof(chosen));
 +                            luks2_memzero(chosen_line, sizeof(chosen_line));
-+                            luks_display_keep_awake(false);
 +                            button_set_power_hold(true);
-+                            power_off();
++                            return WORD_PROMPT_CANCEL;
 +                        }
 +                    } else if (ev == UI_HOLD_U) {
-+                        if (allow_usb) {
-+                            luks2_memzero(chosen, sizeof(chosen));
-+                            luks2_memzero(chosen_line, sizeof(chosen_line));
-+                            button_set_power_hold(true);
-+                            return WORD_PROMPT_USB;
-+                        }
 +                        reveal_words = !reveal_words;
 +                    } else if (ev == UI_HOLD_C) {
 +do_submit:
@@ -1181,10 +1111,82 @@ index 00000000..df584d8c
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* On-device empty-FAT32 LUKS2 bootstrap flow                          */
++/* On-device MBR Vault size picker (floating-point + KiB/MiB/GiB)      */
 +
-+static bool confirm_encrypt_empty_sd(struct entropy_pool *ep)
++static const char *size_unit_name(enum luks2_size_unit u)
 +{
++    switch (u) {
++    case LUKS2_UNIT_KIB: return "KiB";
++    case LUKS2_UNIT_GIB: return "GiB";
++    case LUKS2_UNIT_MIB:
++    default:             return "MiB";
++    }
++}
++
++static void format_sectors_human(uint64_t sectors, char *buf, size_t buf_len)
++{
++    enum luks2_size_unit u = (sectors >= 2097152ULL)
++                             ? LUKS2_UNIT_GIB : LUKS2_UNIT_MIB;
++    uint32_t w = 0u, f = 0u;
++    luks2_sectors_to_size(sectors, u, &w, &f);
++    snprintf(buf, buf_len, "%u.%02u %s",
++             (unsigned)w, (unsigned)f, size_unit_name(u));
++}
++
++static void size_digits_from_wf(uint32_t whole, uint32_t frac, uint8_t d[10])
++{
++    uint32_t w = whole > 99999999u ? 99999999u : whole;
++    uint32_t f = frac > 99u ? 99u : frac;
++    for (int i = 7; i >= 0; i--) {
++        d[i] = (uint8_t)(w % 10u);
++        w /= 10u;
++    }
++    d[8] = (uint8_t)(f / 10u);
++    d[9] = (uint8_t)(f % 10u);
++}
++
++static void size_digits_to_wf(const uint8_t d[10], uint32_t *out_w, uint32_t *out_f)
++{
++    uint32_t w = 0u;
++    for (int i = 0; i < 8; i++)
++        w = w * 10u + (uint32_t)d[i];
++    *out_w = w;
++    *out_f = (uint32_t)d[8] * 10u + (uint32_t)d[9];
++}
++
++static int size_first_nonzero_digit(const uint8_t d[10])
++{
++    for (int i = 0; i < 7; i++) {
++        if (d[i] != 0u)
++            return i;
++    }
++    return 7;
++}
++
++static bool prompt_vault_size(uint8_t part_index, uint64_t free_sectors,
++                              struct entropy_pool *ep,
++                              uint64_t *out_sectors)
++{
++    static const uint64_t pow10_10[10] = {
++        1000000000ULL, 100000000ULL, 10000000ULL, 1000000ULL, 100000ULL,
++        10000ULL,      1000ULL,      100ULL,      10ULL,      1ULL
++    };
++
++    uint64_t def_sec = (uint64_t)LUKS2_DEFAULT_VAULT_MIB * 2048ULL;
++    if (def_sec > free_sectors)
++        def_sec = free_sectors;
++
++    enum luks2_size_unit unit = LUKS2_UNIT_MIB;
++    uint32_t w = 0u, f = 0u;
++    uint8_t digits[10];
++    luks2_sectors_to_size(def_sec, unit, &w, &f);
++    size_digits_from_wf(w, f, digits);
++
++    bool exact_valid = true;
++    uint64_t exact_sectors = def_sec;
++    int cursor = size_first_nonzero_digit(digits); /* 0..9=digits, 10=unit */
++    char err_msg[24] = "";
++
 +    struct btnq_reader br;
 +    btnq_init(&br);
 +    button_set_power_hold(false);
@@ -1194,32 +1196,250 @@ index 00000000..df584d8c
 +        backlight_on();
 +        if (redraw) {
 +            redraw = false;
++            size_digits_to_wf(digits, &w, &f);
++            uint64_t cur_sec = exact_valid ? exact_sectors
++                                           : luks2_size_to_sectors(w, f, unit);
++
 +            const char *hlbl = "";
-+            uint32_t pct = btnq_hold_pct(&br, &hlbl);
++            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
++            if (hpct > 0u) {
++                if (br.active == BUTTON_SELECT)    hlbl = "Confirm size...";
++                else if (br.active == BUTTON_UP)   hlbl = "Set max free...";
++                else if (br.active == BUTTON_DOWN) hlbl = "Cancelling...";
++            }
++
 +            lcd_clear_display();
-+            draw_header_bar(true, "EMPTY FAT32 SD");
-+            lcd_puts(0, 3, "Encrypt SD card with");
-+            lcd_puts(0, 4, "LUKS2 Argon2id?");
-+            lcd_puts(0, 6, "7-word pass (77 bits)");
-+            lcd_puts(0, 7, "+ custom boot knock");
-+            if (pct > 0u)
-+                draw_progress_bar(82, pct);
-+            lcd_hline(0, 127, 118);
-+            lcd_puts(0, 16, "Hold C: Encrypt LUKS2");
-+            lcd_puts(0, 18, "Press L: Skip (plain)");
++            draw_header_bar(true, "VAULT SIZE");
++
++            char free_str[16];
++            format_sectors_human(free_sectors, free_str, sizeof(free_str));
++            lcd_putsf(0, 2, "Free: %s (P%u)",
++                      free_str, (unsigned)(part_index + 1u));
++            lcd_puts(0, 3, "Min: 36.52 MiB");
++
++            /* Render editable fixed-point value + unit on row 6 (cols 1..17) */
++            char val_line[22];
++            char cur_line[22];
++            memset(val_line, ' ', 21u);
++            memset(cur_line, ' ', 21u);
++            val_line[21] = '\0';
++            cur_line[21] = '\0';
++
++            int first_nz = size_first_nonzero_digit(digits);
++            for (int i = 0; i < 8; i++) {
++                if (i >= first_nz || i == cursor)
++                    val_line[1 + i] = (char)('0' + digits[i]);
++            }
++            val_line[9] = '.';
++            val_line[10] = (char)('0' + digits[8]);
++            val_line[11] = (char)('0' + digits[9]);
++
++            const char *uname = size_unit_name(unit);
++            val_line[13] = (cursor == 10) ? '[' : ' ';
++            val_line[14] = uname[0];
++            val_line[15] = uname[1];
++            val_line[16] = uname[2];
++            val_line[17] = (cursor == 10) ? ']' : ' ';
++
++            if (cursor < 8) {
++                cur_line[1 + cursor] = '^';
++            } else if (cursor == 8) {
++                cur_line[10] = '^';
++            } else if (cursor == 9) {
++                cur_line[11] = '^';
++            } else {
++                memcpy(cur_line + 13, "^^^^^", 5u);
++            }
++
++            lcd_puts(0, 6, val_line);
++            lcd_puts(0, 7, cur_line);
++
++            if (err_msg[0] != '\0') {
++                lcd_puts(0, 9, err_msg);
++            } else if (cur_sec < LUKS2_MIN_VAULT_SECTORS) {
++                lcd_puts(0, 9, "Too small (<36.52M)");
++            } else if (cur_sec > free_sectors) {
++                lcd_puts(0, 9, "Exceeds free space!");
++            } else {
++                enum luks2_size_unit alt_u = (unit == LUKS2_UNIT_MIB)
++                    ? ((cur_sec >= 2097152ULL) ? LUKS2_UNIT_GIB : LUKS2_UNIT_KIB)
++                    : LUKS2_UNIT_MIB;
++                uint32_t aw = 0u, af = 0u;
++                luks2_sectors_to_size(cur_sec, alt_u, &aw, &af);
++                lcd_putsf(0, 9, " = %u.%02u %s",
++                          (unsigned)aw, (unsigned)af, size_unit_name(alt_u));
++            }
++
++            lcd_hline(0, 127, 114);
++            if (hpct > 0u) {
++                lcd_puts(0, 15, hlbl);
++                draw_progress_bar(132, hpct);
++            } else {
++                lcd_puts(0, 15, "L/R:Move  U/D:Change");
++                lcd_puts(0, 16, "C:KiB/MiB/GiB");
++                lcd_puts(0, 17, "Hold C:OK  Hold U:Max");
++                lcd_puts(0, 18, "Hold D:Cancel");
++            }
 +            lcd_update();
 +        }
 +
 +        long raw = button_get_w_tmo(10);
 +        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev != UI_NONE) {
++                redraw = true;
++                if (ev != UI_PROGRESS)
++                    err_msg[0] = '\0';
++
++                if (ev == UI_TAP_L || ev == UI_HOLD_L) {
++                    if (cursor > 0)
++                        cursor--;
++                } else if (ev == UI_TAP_R) {
++                    if (cursor < 10)
++                        cursor++;
++                } else if (ev == UI_TAP_U || ev == UI_TAP_D) {
++                    if (cursor < 10) {
++                        size_digits_to_wf(digits, &w, &f);
++                        uint64_t val = (uint64_t)w * 100ULL + (uint64_t)f;
++                        uint64_t step = pow10_10[cursor];
++                        if (ev == UI_TAP_U) {
++                            if (val <= 9999999999ULL - step)
++                                val += step;
++                            else
++                                val = 9999999999ULL;
++                        } else {
++                            if (val >= step)
++                                val -= step;
++                            else
++                                val = 0ULL;
++                        }
++                        size_digits_from_wf((uint32_t)(val / 100ULL),
++                                            (uint32_t)(val % 100ULL), digits);
++                        exact_valid = false;
++                    } else {
++                        size_digits_to_wf(digits, &w, &f);
++                        uint64_t cur_sec = exact_valid
++                            ? exact_sectors
++                            : luks2_size_to_sectors(w, f, unit);
++                        unit = (enum luks2_size_unit)(((int)unit + (ev == UI_TAP_U ? 1 : 2)) % 3);
++                        luks2_sectors_to_size(cur_sec, unit, &w, &f);
++                        size_digits_from_wf(w, f, digits);
++                        exact_valid = !(w == 99999999u && f == 99u);
++                        exact_sectors = cur_sec;
++                    }
++                } else if (ev == UI_TAP_C) {
++                    if (cursor < 10) {
++                        cursor = 10;
++                    } else {
++                        size_digits_to_wf(digits, &w, &f);
++                        uint64_t cur_sec = exact_valid
++                            ? exact_sectors
++                            : luks2_size_to_sectors(w, f, unit);
++                        unit = (enum luks2_size_unit)(((int)unit + 1) % 3);
++                        luks2_sectors_to_size(cur_sec, unit, &w, &f);
++                        size_digits_from_wf(w, f, digits);
++                        exact_valid = !(w == 99999999u && f == 99u);
++                        exact_sectors = cur_sec;
++                    }
++                } else if (ev == UI_HOLD_U) {
++                    unit = (free_sectors >= 2097152ULL)
++                           ? LUKS2_UNIT_GIB : LUKS2_UNIT_MIB;
++                    luks2_sectors_to_size(free_sectors, unit, &w, &f);
++                    size_digits_from_wf(w, f, digits);
++                    exact_valid = true;
++                    exact_sectors = free_sectors;
++                } else if (ev == UI_HOLD_D) {
++                    button_set_power_hold(true);
++                    return false;
++                } else if (ev == UI_HOLD_C) {
++                    size_digits_to_wf(digits, &w, &f);
++                    uint64_t cur_sec = exact_valid
++                        ? exact_sectors
++                        : luks2_size_to_sectors(w, f, unit);
++                    if (cur_sec < LUKS2_MIN_VAULT_SECTORS) {
++                        snprintf(err_msg, sizeof(err_msg), "Min size 36.52 MiB!");
++                    } else if (cur_sec > free_sectors) {
++                        snprintf(err_msg, sizeof(err_msg), "Exceeds free space!");
++                    } else {
++                        draw_progress_bar(132, 100u);
++                        lcd_update();
++                        *out_sectors = cur_sec;
++                        button_set_power_hold(true);
++                        return true;
++                    }
++                }
++            }
++            raw = button_get(false);
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* On-device LUKS2 Vault creation / reformat flow                      */
++
++static bool confirm_format_partition(uint8_t part_index, uint64_t sectors,
++                                     bool existing_luks,
++                                     bool create_mbr_entry,
++                                     struct entropy_pool *ep)
++{
++    struct btnq_reader br;
++    btnq_init(&br);
++    button_set_power_hold(false);
++    bool redraw = true;
++    char sz_str[16];
++    format_sectors_human(sectors, sz_str, sizeof(sz_str));
++
++    for (;;) {
++        backlight_on();
++        if (redraw) {
++            redraw = false;
++            const char *hlbl = "";
++            uint32_t pct = btnq_hold_pct(&br, &hlbl);
++            lcd_clear_display();
++            draw_header_bar(true, create_mbr_entry
++                            ? "PROVISION VAULT"
++                            : (existing_luks ? "REFORMAT VAULT" : "CREATE VAULT"));
++            lcd_putsf(0, 3, "Part %u (%s)",
++                      (unsigned)(part_index + 1u), sz_str);
++            if (create_mbr_entry) {
++                lcd_putsf(0, 4, "Writes MBR slot %u",
++                          (unsigned)(part_index + 1u));
++                lcd_puts(0, 5, "Part 1 stays intact.");
++            } else {
++                lcd_puts(0, 4, "ERASES ALL DATA ON");
++                lcd_putsf(0, 5, "PARTITION %u!", (unsigned)(part_index + 1u));
++            }
++            lcd_puts(0, 7, "LUKS2 Argon2id 128K");
++            lcd_puts(0, 8, "7-word pass (77 bits)");
++            if (pct > 0u)
++                draw_progress_bar(92, pct);
++            lcd_hline(0, 127, 118);
++            lcd_puts(0, 16, create_mbr_entry
++                     ? "Hold C: Create Vault"
++                     : "Hold C: Format Vault");
++            lcd_puts(0, 18, "Press L: Cancel");
++            lcd_update();
++        }
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
 +            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
 +            if (ev == UI_TAP_L) {
 +                button_set_power_hold(true);
 +                return false;
 +            }
 +            if (ev == UI_HOLD_C) {
-+                /* Flash 100% bar and immediately transition (no release wait!) */
-+                draw_progress_bar(82, 100u);
++                draw_progress_bar(92, 100u);
 +                lcd_update();
 +                button_set_power_hold(true);
 +                return true;
@@ -1231,19 +1451,20 @@ index 00000000..df584d8c
 +    }
 +}
 +
-+static enum luks2_decoy_mode choose_decoy_screen(struct entropy_pool *ep)
++static bool choose_decoy_screen(struct entropy_pool *ep,
++                                enum luks2_decoy_mode *out_mode)
 +{
 +    static const char *const names[4] = {
++        "None (direct unlock)",
 +        "No partition msg",
-+        "Rockbox boot logo",
-+        "Blank dark screen",
-+        "None (show padlock)"
++        "Rockbox standby",
++        "Blank dark screen"
 +    };
 +    static const enum luks2_decoy_mode modes[4] = {
++        LUKS2_DECOY_NONE,
 +        LUKS2_DECOY_NOPART,
 +        LUKS2_DECOY_LOGO,
-+        LUKS2_DECOY_BLANK,
-+        LUKS2_DECOY_NONE
++        LUKS2_DECOY_BLANK
 +    };
 +
 +    int sel = 0;
@@ -1257,30 +1478,39 @@ index 00000000..df584d8c
 +        if (redraw) {
 +            redraw = false;
 +            lcd_clear_display();
-+            draw_header_bar(false, "BOOT DECOY SCREEN");
-+            lcd_puts(0, 3, "Shown before knock:");
++            draw_header_bar(false, "VAULT KNOCK GATE");
++            lcd_puts(0, 3, "Optional decoy screen:");
 +            for (int i = 0; i < 4; i++)
 +                lcd_putsf(0, 5 + i * 2, "%c %s", (i == sel) ? '>' : ' ', names[i]);
 +            lcd_hline(0, 127, 126);
-+            lcd_puts(0, 17, "U/D: Choose  C: OK");
++            lcd_puts(0, 17, "U/D:Choose C:OK L:No");
 +            lcd_update();
 +        }
 +
 +        long raw = button_get_w_tmo(10);
 +        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
 +            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
 +            if (ev == UI_TAP_U && sel > 0)      { sel--; redraw = true; }
 +            else if (ev == UI_TAP_D && sel < 3) { sel++; redraw = true; }
-+            else if (ev == UI_TAP_C || ev == UI_HOLD_C) {
++            else if (ev == UI_TAP_L) {
 +                button_set_power_hold(true);
-+                return modes[sel];
++                return false;
++            } else if (ev == UI_TAP_C || ev == UI_HOLD_C) {
++                *out_mode = modes[sel];
++                button_set_power_hold(true);
++                return true;
 +            }
 +            raw = button_get(false);
 +        }
 +    }
 +}
 +
-+static void record_knock_once(const char *title, struct entropy_pool *ep,
++static bool record_knock_once(const char *title, struct entropy_pool *ep,
 +                              uint8_t out_seq[LUKS2_KNOCK_MAX_LEN],
 +                              uint8_t *out_len)
 +{
@@ -1327,6 +1557,11 @@ index 00000000..df584d8c
 +
 +        long raw = button_get_w_tmo(10);
 +        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
 +            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
 +            if (ev != UI_NONE) {
 +                redraw = true;
@@ -1339,7 +1574,12 @@ index 00000000..df584d8c
 +                else if (ev == UI_TAP_R) code = 'R';
 +                else if (ev == UI_TAP_C) code = 'C';
 +                else if (ev == UI_HOLD_L) {
-+                    if (len > 0u) len--;
++                    if (len > 0u) {
++                        len--;
++                    } else {
++                        button_set_power_hold(true);
++                        return false;
++                    }
 +                } else if (ev == UI_HOLD_D) {
 +                    len = 0u;
 +                } else if (ev == UI_HOLD_C) {
@@ -1349,7 +1589,7 @@ index 00000000..df584d8c
 +                    } else {
 +                        *out_len = len;
 +                        button_set_power_hold(true);
-+                        return;
++                        return true;
 +                    }
 +                }
 +                if (code != 0u && len < LUKS2_KNOCK_MAX_LEN)
@@ -1360,19 +1600,26 @@ index 00000000..df584d8c
 +    }
 +}
 +
-+static void configure_knock_token(enum luks2_decoy_mode decoy,
++static bool configure_knock_token(enum luks2_decoy_mode decoy,
 +                                  struct entropy_pool *ep,
 +                                  struct luks2_knock_config *out_knock)
 +{
 +    memset(out_knock, 0, sizeof(*out_knock));
 +    if (decoy == LUKS2_DECOY_NONE)
-+        return;
++        return true;
 +
 +    uint8_t k1[LUKS2_KNOCK_MAX_LEN], k2[LUKS2_KNOCK_MAX_LEN];
 +    uint8_t l1 = 0u, l2 = 0u;
 +    for (;;) {
-+        record_knock_once("SET BOOT KNOCK", ep, k1, &l1);
-+        record_knock_once("CONFIRM BOOT KNOCK", ep, k2, &l2);
++        if (!record_knock_once("SET VAULT KNOCK", ep, k1, &l1)) {
++            luks2_memzero(k1, sizeof(k1));
++            return false;
++        }
++        if (!record_knock_once("CONFIRM KNOCK", ep, k2, &l2)) {
++            luks2_memzero(k1, sizeof(k1));
++            luks2_memzero(k2, sizeof(k2));
++            return false;
++        }
 +        if (l1 == l2 && luks2_ct_eq(k1, k2, l1))
 +            break;
 +        lcd_clear_display();
@@ -1394,9 +1641,10 @@ index 00000000..df584d8c
 +    luks2_memzero(k1, sizeof(k1));
 +    luks2_memzero(k2, sizeof(k2));
 +    luks2_memzero(snap, sizeof(snap));
++    return true;
 +}
 +
-+static void collect_extra_entropy(struct entropy_pool *ep, uint32_t min_edges)
++static bool collect_extra_entropy(struct entropy_pool *ep, uint32_t min_edges)
 +{
 +    uint32_t last_edges = UINT32_MAX;
 +    button_clear_queue();
@@ -1417,19 +1665,25 @@ index 00000000..df584d8c
 +        }
 +        long ev = button_get_w_tmo(10);
 +        while (ev != BUTTON_NONE) {
++            if (ev == SYS_USB_CONNECTED || ev == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(ev);
++                return false;
++            }
 +            if (!(ev & SYS_EVENT))
 +                entropy_add_event(ep, ev);
 +            ev = button_get(false);
 +        }
 +    }
 +    button_set_power_hold(true);
++    return true;
 +}
 +
-+static void generate_shuffle_passphrase(struct entropy_pool *ep,
++static bool generate_shuffle_passphrase(struct entropy_pool *ep,
 +                                        uint16_t out_ids[LUKS2_MAX_WORD_COUNT],
 +                                        size_t *out_word_count)
 +{
-+    size_t wcnt = LUKS2_DEFAULT_WORD_COUNT; /* 7 words = 77 bits */
++    size_t wcnt = LUKS2_DEFAULT_WORD_COUNT;
 +    uint64_t shuffle_idx = 0u;
 +    uint8_t snap[64];
 +
@@ -1467,19 +1721,25 @@ index 00000000..df584d8c
 +
 +            lcd_hline(0, 127, 114);
 +            if (hpct > 0u) {
-+                lcd_puts(0, 15, "Accepting words...");
++                lcd_puts(0, 15, br.active == BUTTON_DOWN ? "Cancelling..." : "Accepting words...");
 +                draw_progress_bar(132, hpct);
 +            } else {
 +                lcd_puts(0, 15, "Tap C/L/R: Shuffle");
 +                lcd_puts(0, 16, "Tap U/D: 6/7/8 words");
 +                lcd_puts(0, 17, "Hold C: Accept & test");
-+                lcd_puts(0, 18, "(hyphen-separated)");
++                lcd_puts(0, 18, "Hold D: Cancel");
 +            }
 +            lcd_update();
 +        }
 +
 +        long raw = button_get_w_tmo(10);
 +        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                luks2_memzero(snap, sizeof(snap));
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
 +            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
 +            if (ev == UI_TAP_R || ev == UI_TAP_L || ev == UI_TAP_C) {
 +                entropy_snapshot(ep, snap);
@@ -1492,13 +1752,17 @@ index 00000000..df584d8c
 +                entropy_snapshot(ep, snap);
 +                luks2_words_generate(snap, shuffle_idx++, out_ids, wcnt);
 +                redraw = true;
++            } else if (ev == UI_HOLD_D) {
++                luks2_memzero(snap, sizeof(snap));
++                button_set_power_hold(true);
++                return false;
 +            } else if (ev == UI_HOLD_C) {
 +                draw_progress_bar(132, 100u);
 +                lcd_update();
 +                luks2_memzero(snap, sizeof(snap));
 +                *out_word_count = wcnt;
 +                button_set_power_hold(true);
-+                return;
++                return true;
 +            } else if (ev == UI_PROGRESS) {
 +                redraw = true;
 +            }
@@ -1507,22 +1771,171 @@ index 00000000..df584d8c
 +    }
 +}
 +
-+static __attribute__((noinline)) void run_bootstrap_flow(void)
-+{
-+    struct entropy_pool ep;
-+    entropy_init(&ep);
-+    luks_display_keep_awake(true);
++/* ------------------------------------------------------------------ */
++/* Core Vault actions: mount, lock, unlock, format, info               */
 +
-+    if (!confirm_encrypt_empty_sd(&ep)) {
-+        luks_display_keep_awake(false);
-+        return;
++static int vault_mount_unlocked(void)
++{
++    struct yp3_vault_state st;
++    if (!yp3_luks_get_vault_state(&st))
++        return -1;
++
++    int vol = disk_mount_partition_at(0, (int)st.part_index,
++                                      (sector_t)st.data_phys_start);
++    if (vol >= 0) {
++        yp3_luks_set_vault_volume(vol);
++        return vol;
++    }
++    return -1;
++}
++
++static bool vault_format_inner_fat32(bool arena_held)
++{
++    struct yp3_vault_state st;
++    if (!yp3_luks_get_vault_state(&st))
++        return false;
++
++    uint64_t logical_sec = st.data_phys_end - st.data_phys_start;
++    if (logical_sec < 66600u)
++        return false;
++
++    bool local_arena = false;
++    if (!arena_held) {
++        if (!vault_acquire_arena())
++            return false;
++        local_arena = true;
 +    }
 +
-+    enum luks2_decoy_mode decoy = choose_decoy_screen(&ep);
-+    struct luks2_knock_config knock;
-+    configure_knock_token(decoy, &ep, &knock);
++    struct progress_ui_ctx fui = {
++        .title = "FORMATTING FAT32...",
++        .subtitle = "Inside LUKS2 Vault",
++        .last_pct = 999u
++    };
++    progress_cb_lcd(&fui, 0u, 100u);
 +
-+    collect_extra_entropy(&ep, 32u);
++    cpu_boost(true);
++    int rc = luks2_format_fat32(active_xts_sd_io, &st, logical_sec, "YP3_VAULT",
++                                pluginbuf + 32768u, 16384u,
++                                progress_cb_lcd, &fui);
++    cpu_boost(false);
++    luks2_memzero(pluginbuf, 49152u);
++
++    if (local_arena)
++        vault_release_arena();
++
++    return rc == LUKS2_OK;
++}
++
++static void vault_do_lock(void)
++{
++    struct yp3_vault_state st;
++    if (!yp3_luks_get_vault_state(&st))
++        return;
++
++    /* Stop playback only if the current track lives on the Vault volume;
++     * music playing from Partition 1 continues uninterrupted. */
++    if (st.volume >= 0 && audio_status() != 0) {
++        struct mp3entry *id3 = audio_current_track();
++        if (id3 && path_strip_volume(id3->path, NULL, false) == st.volume) {
++            audio_hard_stop();
++            codec_unload();
++        }
++    }
++
++    if (st.volume >= 0 &&
++        path_strip_volume(global_status.browse_last_folder, NULL, false) == st.volume) {
++        strcpy(global_status.browse_last_folder, "/");
++    }
++
++    if (st.volume >= 0)
++        disk_unmount_volume(st.volume);
++
++    yp3_luks_clear_keys();
++    splash(HZ, "Vault locked");
++}
++
++static int vault_do_browse(void)
++{
++    struct yp3_vault_state st;
++    if (!yp3_luks_get_vault_state(&st) || st.volume < 0)
++        return GO_TO_ROOT;
++
++    make_volume_root(st.volume, global_status.browse_last_folder);
++    return GO_TO_FILEBROWSER;
++}
++
++static __attribute__((noinline)) bool vault_do_format_partition(uint8_t part_index,
++                                                                uint64_t part_lba,
++                                                                uint64_t part_sectors,
++                                                                bool existing_luks,
++                                                                bool create_mbr_entry)
++{
++    if (part_sectors < LUKS2_MIN_VAULT_SECTORS) {
++        splash(HZ * 2, "Space too small (min 37 MiB)");
++        return false;
++    }
++
++    if (!vault_acquire_arena())
++        return false;
++
++    /* If this secondary partition was mounted as plain FAT, unmount it first. */
++    if (!create_mbr_entry) {
++        for (int v = 1; v < NUM_VOLUMES; v++) {
++            if (volume_partition(v) == (int)part_index) {
++                if (path_strip_volume(global_status.browse_last_folder, NULL, false) == v)
++                    strcpy(global_status.browse_last_folder, "/");
++                disk_unmount_volume(v);
++            }
++        }
++    }
++
++    vault_ui_enter();
++    vault_display_keep_awake(true);
++
++    struct entropy_pool ep;
++    entropy_init(&ep);
++
++    if (create_mbr_entry) {
++        uint64_t chosen_sectors = 0u;
++        if (!prompt_vault_size(part_index, part_sectors, &ep, &chosen_sectors)) {
++            vault_display_keep_awake(false);
++            vault_ui_leave();
++            vault_release_arena();
++            return false;
++        }
++        part_sectors = chosen_sectors;
++    }
++
++    if (!confirm_format_partition(part_index, part_sectors, existing_luks,
++                                  create_mbr_entry, &ep)) {
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        return false;
++    }
++
++    enum luks2_decoy_mode decoy = LUKS2_DECOY_NONE;
++    if (!choose_decoy_screen(&ep, &decoy)) {
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        return false;
++    }
++
++    struct luks2_knock_config knock;
++    if (!configure_knock_token(decoy, &ep, &knock)) {
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        return false;
++    }
++
++    if (!collect_extra_entropy(&ep, 32u)) {
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        return false;
++    }
 +
 +    uint16_t gen_ids[LUKS2_MAX_WORD_COUNT];
 +    size_t wcnt = LUKS2_DEFAULT_WORD_COUNT;
@@ -1531,7 +1944,15 @@ index 00000000..df584d8c
 +    size_t pass_len = 0u, check_len = 0u;
 +
 +    for (;;) {
-+        generate_shuffle_passphrase(&ep, gen_ids, &wcnt);
++        if (!generate_shuffle_passphrase(&ep, gen_ids, &wcnt)) {
++            luks2_memzero(gen_ids, sizeof(gen_ids));
++            luks2_memzero(pass_target, sizeof(pass_target));
++            luks2_memzero(pass_check, sizeof(pass_check));
++            vault_display_keep_awake(false);
++            vault_ui_leave();
++            vault_release_arena();
++            return false;
++        }
 +        int flen = luks2_words_format_hyphen(gen_ids, wcnt,
 +                                             pass_target, sizeof(pass_target));
 +        if (flen <= 0)
@@ -1540,8 +1961,10 @@ index 00000000..df584d8c
 +
 +        for (;;) {
 +            luks2_memzero(pass_check, sizeof(pass_check));
-+            prompt_word_passphrase("VERIFY", "Type your words", false,
-+                                   wcnt, &ep, pass_check, &check_len);
++            enum word_prompt_rc vrc = prompt_word_passphrase("VERIFY", "Type your words", true,
++                                                             wcnt, &ep, pass_check, &check_len);
++            if (vrc == WORD_PROMPT_CANCEL)
++                goto reroll;
 +            if (check_len == pass_len &&
 +                luks2_ct_eq(pass_target, pass_check, pass_len))
 +                goto confirmed;
@@ -1575,70 +1998,72 @@ index 00000000..df584d8c
 +    uint8_t seed[64];
 +    entropy_finish(&ep, seed);
 +
-+    struct boot_argon_alloc ba;
-+    if (!alloc_boot_argon_mem(&ba, LUKS2_DEFAULT_MEM_KIB + LUKS2_ARGON2_SCRATCH_BLOCKS)) {
++    struct vault_argon_alloc ba;
++    if (!alloc_vault_argon_mem(&ba, LUKS2_DEFAULT_MEM_KIB + LUKS2_ARGON2_SCRATCH_BLOCKS)) {
 +        luks2_memzero(pass_target, sizeof(pass_target));
 +        luks2_memzero(seed, sizeof(seed));
-+        lcd_clear_display();
-+        lcd_puts(0, 3, "LUKS2 format error:");
-+        lcd_puts(0, 5, "Not enough boot RAM");
-+        lcd_update();
-+        sleep(HZ * 3);
-+        free_boot_argon_mem(&ba);
-+        luks_display_keep_awake(false);
-+        return;
++        free_vault_argon_mem(&ba);
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        splash(HZ * 2, "Not enough RAM for Argon2id");
++        return false;
++    }
++
++    if (create_mbr_entry) {
++        int mrc = luks2_mbr_create_partition(whole_disk_raw_io, NULL,
++                                             (uint64_t)yp3_sd_total_sectors(),
++                                             part_index, part_lba, part_sectors,
++                                             0x83u);
++        if (mrc != LUKS2_OK) {
++            luks2_memzero(pass_target, sizeof(pass_target));
++            luks2_memzero(seed, sizeof(seed));
++            free_vault_argon_mem(&ba);
++            vault_display_keep_awake(false);
++            vault_ui_leave();
++            vault_release_arena();
++            splashf(HZ * 3, "MBR write failed (%d)", mrc);
++            return false;
++        }
 +    }
 +
 +    struct progress_ui_ctx pui = {
-+        .title = "CREATING LUKS2...",
-+        .subtitle = "Argon2id 256K t=12",
++        .title = "CREATING VAULT...",
++        .subtitle = "Argon2id 128K t=24",
 +        .last_pct = 999u
 +    };
 +    progress_cb_lcd(&pui, 0u, 100u);
 +
-+    uint32_t total_sec = yp3_sd_total_sectors();
++    struct vault_part_ctx pctx = { part_lba, part_sectors };
 +    struct luks2_unlock_result res;
-+    int rc = luks2_format(raw_sd_io, NULL, total_sec,
++    cpu_boost(true);
++    int rc = luks2_format(part_raw_sd_io, &pctx, part_sectors,
 +                          (const uint8_t *)pass_target, pass_len,
 +                          seed, LUKS2_DEFAULT_MEM_KIB, LUKS2_DEFAULT_TIME,
 +                          &knock, &ba.mem, pluginbuf,
 +                          progress_cb_lcd, &pui, &res);
++    cpu_boost(false);
 +
 +    luks2_memzero(seed, sizeof(seed));
-+    free_boot_argon_mem(&ba);
++    free_vault_argon_mem(&ba);
 +
 +    if (rc != LUKS2_OK) {
 +        luks2_memzero(pass_target, sizeof(pass_target));
-+        lcd_clear_display();
-+        lcd_puts(0, 4, "LUKS2 format failed");
-+        lcd_putsf(0, 6, "Error code: %d", rc);
-+        lcd_update();
-+        sleep(HZ * 3);
-+        luks_display_keep_awake(false);
-+        return;
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        splashf(HZ * 3, "LUKS2 format failed (%d)", rc);
++        return false;
 +    }
 +
-+    install_luks_key(&res);
++    yp3_luks_install_vault_key(part_index, part_lba, part_sectors, &res);
 +    luks2_memzero(&res, sizeof(res));
 +
-+    struct progress_ui_ctx fui = {
-+        .title = "FORMATTING FAT32...",
-+        .subtitle = "Inside LUKS2 volume",
-+        .last_pct = 999u
-+    };
-+    progress_cb_lcd(&fui, 0u, 100u);
-+
-+    uint64_t logical_sec = (uint64_t)total_sec - luks_data_lba;
-+    /* Pass disjoint upper 16 KiB of idle pluginbuf for 32-sector CMD25 batching;
-+     * active_xts_sd_io uses lower 16 KiB of pluginbuf as XTS ciphertext staging. */
-+    rc = luks2_format_fat32(active_xts_sd_io, NULL, logical_sec, "ROCS_LUKS",
-+                            pluginbuf + 32768u, 16384u,
-+                            progress_cb_lcd, &fui);
-+    luks2_memzero(pluginbuf, 49152u);
++    bool fat_ok = vault_format_inner_fat32(true);
 +
 +    lcd_clear_display();
-+    if (rc == LUKS2_OK) {
-+        draw_header_bar(true, "LUKS2 READY!");
++    if (fat_ok) {
++        draw_header_bar(true, "VAULT READY!");
 +        lcd_puts(0, 2, "Linux cryptsetup key:");
 +        int row = 4;
 +        size_t pos = 0u;
@@ -1661,11 +2086,12 @@ index 00000000..df584d8c
 +            pos = end;
 +        }
 +        lcd_hline(0, 127, 118);
-+        lcd_puts(0, 16, "Keep this private!");
-+        lcd_puts(0, 18, "Press any key to boot");
++        lcd_puts(0, 16, "Write this down!");
++        lcd_puts(0, 18, "Press any key...");
 +    } else {
-+        lcd_putsf(0, 4, "FAT32 format err %d", rc);
-+        lcd_puts(0, 7, "Format via cryptsetup");
++        draw_header_bar(true, "FAT32 FORMAT ERR");
++        lcd_puts(0, 5, "LUKS2 written, but");
++        lcd_puts(0, 6, "FAT32 format failed.");
 +        lcd_puts(0, 12, "Press any key...");
 +    }
 +    lcd_update();
@@ -1676,67 +2102,70 @@ index 00000000..df584d8c
 +        if ((ev & BUTTON_REL) && !(ev & SYS_EVENT))
 +            break;
 +    }
++
 +    luks2_memzero(pass_target, sizeof(pass_target));
-+    luks_display_keep_awake(false);
++    vault_display_keep_awake(false);
++    vault_ui_leave();
++    vault_release_arena();
++
++    if (fat_ok && vault_mount_unlocked() >= 0)
++        return true;
++
++    yp3_luks_clear_keys();
++    return false;
 +}
 +
-+static __attribute__((noinline)) enum yp3_luks_boot_rc run_unlock_flow(void)
++static __attribute__((noinline)) bool vault_do_unlock(uint8_t part_index,
++                                                      uint64_t part_lba,
++                                                      uint64_t part_sectors)
 +{
-+    luks_locked = true;
++    if (!vault_acquire_arena())
++        return false;
++
++    struct vault_part_ctx pctx = { part_lba, part_sectors };
 +    struct luks2_header_info info;
-+    int prc = luks2_probe_header(raw_sd_io, NULL, pluginbuf, &info);
++    int prc = luks2_probe_header(part_raw_sd_io, &pctx, pluginbuf, &info);
 +    luks2_memzero(pluginbuf, LUKS2_HDR_SIZE);
 +
 +    if (prc != LUKS2_OK) {
-+        luks_display_keep_awake(true);
-+        lcd_clear_display();
-+        draw_header_bar(true, "LUKS2 HEADER ERR");
-+        lcd_putsf(0, 3, "Status: %d", prc);
-+        lcd_puts(0, 5, "Use AES-128-XTS 512B");
-+        lcd_puts(0, 6, "Argon2id <=256K p=1");
-+        lcd_puts(0, 9, "Press U for USB Raw");
-+        lcd_puts(0, 11, "Hold C to Power off");
-+        lcd_update();
-+        button_clear_queue();
-+        button_set_power_hold(true);
-+        for (;;) {
-+            long ev = button_get(true);
-+            if (ev == SYS_POWEROFF)
-+                power_off();
-+            if (ev == (BUTTON_UP | BUTTON_REL)) {
-+                luks_display_keep_awake(false);
-+                return YP3_LUKS_BOOT_USB;
-+            }
-+        }
++        vault_release_arena();
++        splashf(HZ * 3, "LUKS2 header error (%d)", prc);
++        return false;
 +    }
 +
-+    if (info.knock.present)
-+        wait_for_knock_decoy(&info.knock);
++    vault_ui_enter();
++    vault_display_keep_awake(true);
 +
-+    luks_display_keep_awake(true);
++    if (info.knock.present) {
++        if (!wait_for_knock_decoy(&info.knock)) {
++            vault_display_keep_awake(false);
++            vault_ui_leave();
++            vault_release_arena();
++            return false;
++        }
++    }
 +
 +    char pass[MAX_PASS_BYTES];
 +    size_t pass_len = 0u;
 +    char status_msg[32] = "";
++    bool unlocked = false;
 +
 +    for (;;) {
 +        luks2_memzero(pass, sizeof(pass));
-+        enum word_prompt_rc pr = prompt_word_passphrase("LOCKED", status_msg,
++        enum word_prompt_rc pr = prompt_word_passphrase("VAULT", status_msg,
 +                                                        true, 0u, NULL,
 +                                                        pass, &pass_len);
-+        if (pr == WORD_PROMPT_USB) {
-+            luks_display_keep_awake(false);
-+            return YP3_LUKS_BOOT_USB;
-+        }
++        if (pr == WORD_PROMPT_CANCEL)
++            break;
 +
-+        struct boot_argon_alloc ba;
++        struct vault_argon_alloc ba;
 +        uint32_t need_mem = info.max_kdf_mem_kib > 0u
 +                            ? (info.max_kdf_mem_kib + LUKS2_ARGON2_SCRATCH_BLOCKS)
 +                            : (LUKS2_DEFAULT_MEM_KIB + LUKS2_ARGON2_SCRATCH_BLOCKS);
 +
-+        if (!alloc_boot_argon_mem(&ba, need_mem)) {
++        if (!alloc_vault_argon_mem(&ba, need_mem)) {
 +            uint32_t have = ba.mem.region_a_blocks + ba.mem.region_b_blocks;
-+            free_boot_argon_mem(&ba);
++            free_vault_argon_mem(&ba);
 +            luks2_memzero(pass, sizeof(pass));
 +            snprintf(status_msg, sizeof(status_msg),
 +                     "Mem %uK > %uK max",
@@ -1746,98 +2175,778 @@ index 00000000..df584d8c
 +        }
 +
 +        struct progress_ui_ctx uui = {
-+            .title = "UNLOCKING...",
++            .title = "UNLOCKING VAULT",
 +            .subtitle = "Running Argon2id",
 +            .last_pct = 999u
 +        };
 +        progress_cb_lcd(&uui, 0u, 100u);
 +
 +        struct luks2_unlock_result res;
-+        int urc = luks2_unlock(raw_sd_io, NULL, &info,
++        cpu_boost(true);
++        int urc = luks2_unlock(part_raw_sd_io, &pctx, &info,
 +                               (const uint8_t *)pass, pass_len,
 +                               &ba.mem, progress_cb_lcd, &uui, &res);
++        cpu_boost(false);
 +
 +        luks2_memzero(pass, sizeof(pass));
-+        free_boot_argon_mem(&ba);
++        free_vault_argon_mem(&ba);
 +
 +        if (urc == LUKS2_OK) {
-+            install_luks_key(&res);
++            yp3_luks_install_vault_key(part_index, part_lba, part_sectors, &res);
 +            luks2_memzero(&res, sizeof(res));
 +            lcd_clear_display();
-+            draw_header_bar(false, "UNLOCKED");
-+            lcd_puts(0, 4, "Mounting Rockbox...");
++            draw_header_bar(false, "VAULT UNLOCKED");
++            lcd_puts(0, 4, "Mounting /<Vault1>...");
 +            lcd_update();
-+            luks_display_keep_awake(false);
-+            return YP3_LUKS_BOOT_OK;
++            unlocked = true;
++            break;
 +        }
 +
 +        if (urc == LUKS2_ERR_MEM_TOO_HIGH)
-+            snprintf(status_msg, sizeof(status_msg), "Argon2 mem > 256K");
++            snprintf(status_msg, sizeof(status_msg), "Argon2 mem too high");
 +        else if (urc == LUKS2_ERR_IO)
 +            snprintf(status_msg, sizeof(status_msg), "SD read I/O error");
 +        else
 +            snprintf(status_msg, sizeof(status_msg), "Wrong passphrase!");
 +    }
++
++    vault_display_keep_awake(false);
++    vault_ui_leave();
++    vault_release_arena();
++
++    if (!unlocked)
++        return false;
++
++    int vol = vault_mount_unlocked();
++    if (vol >= 0) {
++        char vroot[VOL_MAX_LEN + 2];
++        make_volume_root(vol, vroot);
++        splashf(HZ, "Vault mounted at %s", vroot);
++        return true;
++    }
++
++    /* Valid LUKS2 partition whose inner payload has no FAT32 filesystem yet. */
++    if (yesno_pop("No FAT32 inside Vault. Format FAT32 now?")) {
++        vault_ui_enter();
++        vault_display_keep_awake(true);
++        bool fat_ok = vault_format_inner_fat32(false);
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        if (fat_ok && vault_mount_unlocked() >= 0) {
++            splash(HZ, "Vault formatted and mounted");
++            return true;
++        }
++    }
++
++    yp3_luks_clear_keys();
++    splash(HZ * 2, "Failed to mount Vault FAT");
++    return false;
++}
++
++static void vault_show_info(const struct luks2_part_scan *scan)
++{
++    struct simplelist_info info;
++    simplelist_info_init(&info, "Vault Info", 0, NULL);
++    simplelist_reset_lines();
++
++    struct yp3_vault_state st;
++    if (yp3_luks_get_vault_state(&st) && st.volume >= 0) {
++        char vroot[VOL_MAX_LEN + 2];
++        make_volume_root(st.volume, vroot);
++        sector_t sz = 0, fr = 0;
++        volume_size(st.volume, &sz, &fr);
++        simplelist_addline("State: Unlocked");
++        simplelist_addline("Mount: %s", vroot);
++        simplelist_addline("Partition: %u", (unsigned)(st.part_index + 1u));
++        simplelist_addline("Size: %lu MiB", (unsigned long)(sz / 1024u));
++        simplelist_addline("Free: %lu MiB", (unsigned long)(fr / 1024u));
++        simplelist_addline("UUID: %.18s", st.uuid);
++        simplelist_addline("      %s", st.uuid + 18);
++    } else if (scan && scan->has_luks) {
++        simplelist_addline("State: Locked");
++        simplelist_addline("Partition: %u (LUKS2)",
++                           (unsigned)(scan->luks_part_index + 1u));
++        simplelist_addline("Size: %lu MiB",
++                           (unsigned long)(scan->luks_sectors / 2048u));
++        simplelist_addline("Cipher: AES-128-XTS");
++        simplelist_addline("KDF: Argon2id");
++    } else if (scan && (scan->has_mbr_free || scan->has_candidate)) {
++        simplelist_addline("State: Not created");
++        if (scan->has_mbr_free) {
++            char fsz[16];
++            format_sectors_human(scan->free_sectors, fsz, sizeof(fsz));
++            simplelist_addline("MBR Free: %s", fsz);
++            simplelist_addline("Next Slot: Part %u",
++                               (unsigned)(scan->free_part_index + 1u));
++        }
++        if (scan->has_candidate) {
++            char csz[16];
++            format_sectors_human(scan->cand_sectors, csz, sizeof(csz));
++            simplelist_addline("Existing: Part %u (%s)",
++                               (unsigned)(scan->cand_part_index + 1u), csz);
++        }
++        simplelist_addline("Use Vault Setup to");
++        simplelist_addline("create a LUKS2 Vault.");
++    } else {
++        simplelist_addline("No Vault space found.");
++        simplelist_addline("Leave >=37 MiB free");
++        simplelist_addline("after Part 1 (MBR) or");
++        simplelist_addline("create Partition 2.");
++    }
++
++    info.count = simplelist_get_line_count();
++    simplelist_show_list(&info);
 +}
 +
 +/* ------------------------------------------------------------------ */
-+/* Main boot hook (called between storage_init and disk_mount_all)     */
++/* Main userspace Vault menu entry point                               */
 +
-+enum yp3_luks_boot_rc yp3_luks_boot(void)
++static const char *vault_menu_get_name(int selected_item, void *data,
++                                       char *buffer, size_t buffer_len)
 +{
-+    luks_locked = false;
-+    if (yp3_sd_raw_read(0u, 1u, pluginbuf) != 0)
-+        return YP3_LUKS_BOOT_OK;
++    const char *const *items = (const char *const *)data;
++    snprintf(buffer, buffer_len, "%s", items[selected_item]);
++    return buffer;
++}
 +
-+    if (!luks2_is_magic_sector(pluginbuf)) {
-+        if (luks2_detect_empty_fat32(raw_sd_io, NULL, yp3_sd_total_sectors()))
-+            run_bootstrap_flow();
-+        return YP3_LUKS_BOOT_OK;
++int yp3_vault_screen(void)
++{
++    push_current_activity(ACTIVITY_SYSTEMSCREEN);
++
++    for (;;) {
++        if (yp3_vault_is_unlocked()) {
++            static const char *const unlocked_items[] = {
++                "Browse Vault",
++                "Lock Vault",
++                "Vault Info"
++            };
++            struct simplelist_info list;
++            simplelist_info_init(&list, "Vault (Unlocked)",
++                                 (int)ARRAYLEN(unlocked_items),
++                                 (void *)unlocked_items);
++            list.get_name = vault_menu_get_name;
++            list.title_icon = Icon_Folder;
++            if (simplelist_show_list(&list) || list.selection < 0) {
++                pop_current_activity();
++                return GO_TO_ROOT;
++            }
++            if (list.selection == 0) {
++                pop_current_activity_without_refresh();
++                return vault_do_browse();
++            } else if (list.selection == 1) {
++                vault_do_lock();
++                pop_current_activity();
++                return GO_TO_ROOT;
++            } else {
++                vault_show_info(NULL);
++            }
++            continue;
++        }
++
++        struct luks2_part_scan scan;
++        int src = luks2_scan_partitions(whole_disk_raw_io, NULL,
++                                        (uint64_t)yp3_sd_total_sectors(),
++                                        &scan);
++        if (src != LUKS2_OK) {
++            splash(HZ * 2, "SD card read error");
++            pop_current_activity();
++            return GO_TO_ROOT;
++        }
++
++        if (scan.has_luks) {
++            static const char *const locked_items[] = {
++                "Unlock Vault",
++                "Vault Info",
++                "Reformat Vault"
++            };
++            struct simplelist_info list;
++            simplelist_info_init(&list, "Vault (Locked)",
++                                 (int)ARRAYLEN(locked_items),
++                                 (void *)locked_items);
++            list.get_name = vault_menu_get_name;
++            list.title_icon = Icon_Folder;
++            if (simplelist_show_list(&list) || list.selection < 0) {
++                pop_current_activity();
++                return GO_TO_ROOT;
++            }
++            if (list.selection == 0) {
++                if (vault_do_unlock(scan.luks_part_index,
++                                    scan.luks_start_lba,
++                                    scan.luks_sectors)) {
++                    pop_current_activity_without_refresh();
++                    return vault_do_browse();
++                }
++            } else if (list.selection == 1) {
++                vault_show_info(&scan);
++            } else if (list.selection == 2) {
++                if (vault_do_format_partition(scan.luks_part_index,
++                                              scan.luks_start_lba,
++                                              scan.luks_sectors, true, false)) {
++                    pop_current_activity_without_refresh();
++                    return vault_do_browse();
++                }
++            }
++        } else if (scan.has_mbr_free || scan.has_candidate) {
++            char prov_lbl[32];
++            char cand_lbl[32];
++            const char *items[3];
++            uint8_t actions[3];
++            int n_items = 0;
++
++            if (scan.has_mbr_free) {
++                snprintf(prov_lbl, sizeof(prov_lbl), "Provision Vault (Part %u)",
++                         (unsigned)(scan.free_part_index + 1u));
++                items[n_items] = prov_lbl;
++                actions[n_items++] = 1u;
++            }
++            if (scan.has_candidate) {
++                snprintf(cand_lbl, sizeof(cand_lbl), "Format Part %u as Vault",
++                         (unsigned)(scan.cand_part_index + 1u));
++                items[n_items] = cand_lbl;
++                actions[n_items++] = 2u;
++            }
++            items[n_items] = "Vault Info";
++            actions[n_items++] = 3u;
++
++            struct simplelist_info list;
++            simplelist_info_init(&list, "Vault Setup", n_items, (void *)items);
++            list.get_name = vault_menu_get_name;
++            list.title_icon = Icon_Folder;
++            if (simplelist_show_list(&list) || list.selection < 0) {
++                pop_current_activity();
++                return GO_TO_ROOT;
++            }
++            uint8_t act = actions[list.selection];
++            if (act == 1u) {
++                if (vault_do_format_partition(scan.free_part_index,
++                                              scan.free_start_lba,
++                                              scan.free_sectors, false, true)) {
++                    pop_current_activity_without_refresh();
++                    return vault_do_browse();
++                }
++            } else if (act == 2u) {
++                if (vault_do_format_partition(scan.cand_part_index,
++                                              scan.cand_start_lba,
++                                              scan.cand_sectors, false, false)) {
++                    pop_current_activity_without_refresh();
++                    return vault_do_browse();
++                }
++            } else {
++                vault_show_info(&scan);
++            }
++        } else {
++            vault_show_info(&scan);
++            pop_current_activity();
++            return GO_TO_ROOT;
++        }
++    }
++}
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index 785b2ace..4680678e 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -2062,6 +2062,12 @@ target/arm/sl6801/yp3/fault-yp3.c
+ target/arm/sl6801/yp3/lcd-yp3.c
+ target/arm/sl6801/yp3/backlight-yp3.c
+ target/arm/sl6801/yp3/sd-yp3.c
++#ifdef HAVE_YP3_LUKS2
++target/arm/sl6801/yp3/luks2_crypto.c
++target/arm/sl6801/yp3/luks2_format.c
++target/arm/sl6801/yp3/luks2_words.c
++target/arm/sl6801/yp3/luks2-yp3.c
++#endif
+ target/arm/sl6801/yp3/audiohw-yp3.c
+ target/arm/sl6801/yp3/pcm-yp3.c
+ target/arm/sl6801/yp3/adc-yp3.c
+diff --git a/firmware/common/disk.c b/firmware/common/disk.c
+index 4a660eb7..24a26fe8 100644
+--- a/firmware/common/disk.c
++++ b/firmware/common/disk.c
+@@ -542,6 +542,53 @@ int disk_unmount(int drive)
+     return unmounted;
+ }
+ 
++#ifdef HAVE_YP3_LUKS2
++int disk_mount_partition_at(int drive, int partition, sector_t start_sector)
++{
++    if (!CHECK_DRV(drive))
++        return -1;
++
++    disk_writer_lock();
++    int volume = get_free_volume();
++    if (volume < 0)
++    {
++        disk_writer_unlock();
++        return -1;
 +    }
 +
-+    return run_unlock_flow();
++    if (fat_mount(IF_MV(volume,) IF_MD(drive,) start_sector))
++    {
++        disk_writer_unlock();
++        return -1;
++    }
++
++    init_volume(&volumes[volume], drive, partition);
++    volume_onmount_internal(IF_MV(volume));
++    disk_writer_unlock();
++    return volume;
++}
++
++bool disk_unmount_volume(int volume)
++{
++    if (!CHECK_VOL(volume))
++        return false;
++
++    disk_writer_lock();
++    struct volumeinfo *vi = &volumes[volume];
++    if (is_free_volume(vi))
++    {
++        disk_writer_unlock();
++        return false;
++    }
++
++    mark_free_volume(vi);
++    volume_onunmount_internal(IF_MV(volume));
++    fat_unmount(IF_MV(volume));
++    disk_writer_unlock();
++    return true;
++}
++#endif
++
+ int disk_unmount_all(void)
+ {
+     int unmounted = 0;
+@@ -620,7 +667,8 @@ void volume_size(IF_MV(int volume,) sector_t *sizep, sector_t *freep)
+ }
+ 
+ #if defined (HAVE_HOTSWAP) || defined (HAVE_MULTIDRIVE) \
+-    || defined (HAVE_DIRCACHE) || defined(HAVE_BOOTDATA)
++    || defined (HAVE_DIRCACHE) || defined(HAVE_BOOTDATA) \
++    || defined(HAVE_MULTIVOLUME)
+ enum volume_info_type
+ {
+ #ifdef HAVE_HOTSWAP
+@@ -699,4 +747,4 @@ bool volume_ismounted(IF_MV_NONVOID(int volume))
+ #endif /* HAVE_DIRCACHE */
+ 
+ 
+-#endif /* HAVE_HOTSWAP || HAVE_MULTIDRIVE || HAVE_DIRCACHE || HAVE_BOOTDATA */
++#endif /* HAVE_HOTSWAP || HAVE_MULTIDRIVE || HAVE_DIRCACHE || HAVE_BOOTDATA || HAVE_MULTIVOLUME */
+diff --git a/firmware/common/fat.c b/firmware/common/fat.c
+index 3953f46b..d7280bda 100644
+--- a/firmware/common/fat.c
++++ b/firmware/common/fat.c
+@@ -36,6 +36,9 @@
+ #include "panic.h"
+ #include "disk.h"
+ #include "kernel.h"
++#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
++#include "core_alloc.h"
++#endif
+ /*#define LOGF_ENABLE*/
+ #include "logf.h"
+ 
+@@ -1155,6 +1158,57 @@ static void fat_recalc_free_internal32(struct bpb *fat_bpb)
+ {
+     unsigned long free = 0;
+ 
++#if defined(HAVE_YP3_LUKS2) && !defined(BOOTLOADER)
++    /* Batch FAT32 free-cluster recount in 32-sector (16 KiB) bursts when
++     * FSInfo.freecount is unset (0xffffffff), avoiding thousands of
++     * single-sector SD + AES-XTS transfers on large cards. */
++    if (LOG_SECTOR_SIZE(fat_bpb) == 512)
++    {
++        dc_commit_all(IF_MV(fat_bpb->volume));
++        int h = core_alloc_ex(32 * 512, &buflib_ops_locked);
++        if (h > 0)
++        {
++            uint32_t *buf = core_get_data(h);
++            for (unsigned long i = 0; i < fat_bpb->fatsize; )
++            {
++                unsigned long n = fat_bpb->fatsize - i;
++                if (n > 32)
++                    n = 32;
++#ifdef HAVE_FS_SCAN_YIELD
++                yield();
++#endif
++                if (storage_read_sectors(IF_MD(fat_bpb->drive,)
++                                         fat_bpb->startsector + fat_bpb->fatrgnstart + i,
++                                         n, buf) < 0)
++                    break;
++
++                for (unsigned long s = 0; s < n; s++)
++                {
++                    uint32_t *sec = buf + s * CLUSTERS_PER_FAT_SECTOR;
++                    unsigned long base = (i + s) * CLUSTERS_PER_FAT_SECTOR;
++                    for (unsigned long j = 0; j < CLUSTERS_PER_FAT_SECTOR; j++)
++                    {
++                        unsigned long c = base + j;
++                        if (c < 2 || c > fat_bpb->dataclusters + 1)
++                            continue;
++                        if (letoh32(sec[j]) & 0x0fffffff)
++                            continue;
++                        free++;
++                        if (fat_bpb->fsinfo.nextfree == 0xffffffff)
++                            fat_bpb->fsinfo.nextfree = c;
++                    }
++                }
++                i += n;
++            }
++            core_free(h);
++            fat_bpb->fsinfo.freecount = free;
++            update_fsinfo32(fat_bpb);
++            dc_commit_all(IF_MV(fat_bpb->volume));
++            return;
++        }
++    }
++#endif
++
+     for (unsigned long i = 0; i < fat_bpb->fatsize; i++)
+     {
+ #ifdef HAVE_FS_SCAN_YIELD
+diff --git a/firmware/common/pathfuncs.c b/firmware/common/pathfuncs.c
+index 40238357..4921ed87 100644
+--- a/firmware/common/pathfuncs.c
++++ b/firmware/common/pathfuncs.c
+@@ -125,6 +125,10 @@ void init_volume_names(void)
+         if (type < 0 || type > STORAGE_NUM_TYPES)
+             type = STORAGE_NUM_TYPES;
+         voldec = storage_dec_names[storage_dec_indexes[type]];
++#ifdef HAVE_YP3_LUKS2
++        if (volume > 0)
++            voldec = "Vault";
++#endif
+         snprintf(buffer, VOL_MAX_LEN + 1, "%c%s%d%c",
+                 VOL_START_TOK, voldec, volume, VOL_END_TOK);
+         DEBUGF("vol<%d> = %s ", volume, buffer);
+diff --git a/firmware/export/config.h b/firmware/export/config.h
+index e30be06a..a2225d59 100644
+--- a/firmware/export/config.h
++++ b/firmware/export/config.h
+@@ -958,11 +958,13 @@ Lyre prototype 1 */
+ #endif
+ 
+ /* Number of volumes per drive */
++#ifndef NUM_VOLUMES_PER_DRIVE
+ #if defined(HAVE_MULTIVOLUME) && !defined(SIMULATOR) && !(CONFIG_PLATFORM & PLATFORM_HOSTED)
+ #define NUM_VOLUMES_PER_DRIVE 4
+ #else
+ #define NUM_VOLUMES_PER_DRIVE 1
+ #endif
++#endif
+ 
+ /* note to remove multi-partition booting this could be changed to MULTIDRIVE */
+ #if defined(HAVE_BOOTDATA) && defined(BOOT_REDIR) && defined(HAVE_MULTIVOLUME)
+diff --git a/firmware/export/config/yp3.h b/firmware/export/config/yp3.h
+index 2b7b6cf2..d3c67096 100644
+--- a/firmware/export/config/yp3.h
++++ b/firmware/export/config/yp3.h
+@@ -178,6 +178,11 @@
+  * ROM's float encoder (HAVE_BLUETOOTH_SBC_ENCODER, bt-sbc-yp3.c) needs no
+  * SRAM but 53%, too much next to a codec. */
+ #define CONFIG_STORAGE STORAGE_SD
++#ifndef SIMULATOR
++#define HAVE_YP3_LUKS2
++#define HAVE_MULTIVOLUME
++#define NUM_VOLUMES_PER_DRIVE 2
++#endif
+ #define HAVE_FLASH_STORAGE
+ #define HAVE_FAT16SUPPORT
+ #define HAVE_SEMAPHORE_OBJECTS
+diff --git a/firmware/export/disk.h b/firmware/export/disk.h
+index 6e4d236d..a03bbfac 100644
+--- a/firmware/export/disk.h
++++ b/firmware/export/disk.h
+@@ -45,6 +45,10 @@ int disk_mount_all(void); /* returns the # of successful mounts */
+ int disk_mount(int drive);
+ int disk_unmount_all(void);
+ int disk_unmount(int drive);
++#ifdef HAVE_YP3_LUKS2
++int disk_mount_partition_at(int drive, int partition, sector_t start_sector);
++bool disk_unmount_volume(int volume);
++#endif
+ 
+ /* Used when the drive's logical sector size is smaller than the sector size used by the partition table and filesystem.  Notably needed for ipod 5.5G/6G. */
+ #ifdef MAX_VIRT_SECTOR_SIZE
+diff --git a/firmware/powermgmt.c b/firmware/powermgmt.c
+index 1441fa12..2e1828fd 100644
+--- a/firmware/powermgmt.c
++++ b/firmware/powermgmt.c
+@@ -32,6 +32,9 @@
+ #include "audio.h"
+ #include "usb.h"
+ #include "powermgmt.h"
++#ifdef HAVE_YP3_LUKS2
++#include "luks2-yp3.h"
++#endif
+ #include "backlight.h"
+ #include "lcd.h"
+ #include "rtc.h"
+@@ -1043,6 +1046,9 @@ void shutdown_hw(enum shutdown_type sd_type)
+ {
+     charging_algorithm_close();
+     audio_stop();
++#ifdef HAVE_YP3_LUKS2
++    yp3_luks_clear_keys();
++#endif
+ 
+     if (battery_level_safe()) { /* do not save on critical battery */
+         font_unload_all();
+diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.c b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
+new file mode 100644
+index 00000000..b451a4f5
+--- /dev/null
++++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.c
+@@ -0,0 +1,182 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * SL6801 (YP3) partition-scoped LUKS2 Vault runtime crypto state,
++ * SD hot-path XTS hooks, USB/shutdown key scrubbing, and HW entropy helpers.
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "config.h"
++#include "system.h"
++#include "sdmmc.h"
++#include "adc-yp3.h"
++#include "mmio-sl6801.h"
++
++#include "luks2_crypto.h"
++#include "luks2_format.h"
++#include "luks2-yp3.h"
++
++/* ------------------------------------------------------------------ */
++/* Runtime XTS state (~450 bytes permanent BSS)                        */
++
++static struct luks2_xts_ctx luks_xts;
++static bool vault_active;
++static bool vault_raw_usb;
++static int vault_volume = -1;
++static uint8_t vault_part_index;
++static uint64_t vault_part_start_lba;
++static uint64_t vault_part_sectors;
++static uint64_t vault_phys_start;
++static uint64_t vault_phys_end;
++static uint64_t vault_iv_tweak;
++static char vault_uuid[40];
++
++/* ------------------------------------------------------------------ */
++/* Hot-path hooks called by sd-yp3.c (under sd_mutex)                  */
++
++LUKS2_ICODE bool yp3_luks_range_overlaps_vault(uint64_t phys_start,
++                                               uint32_t count)
++{
++    if (!vault_active || vault_raw_usb || count == 0u)
++        return false;
++    uint64_t phys_end = phys_start + (uint64_t)count;
++    return phys_start < vault_phys_end && phys_end > vault_phys_start;
++}
++
++LUKS2_ICODE bool yp3_luks_sector_in_vault(uint64_t phys_lba,
++                                          uint64_t *logical_lba_out)
++{
++    if (!vault_active || vault_raw_usb)
++        return false;
++    if (phys_lba >= vault_phys_start && phys_lba < vault_phys_end) {
++        *logical_lba_out = phys_lba - vault_phys_start;
++        return true;
++    }
++    return false;
++}
++
++LUKS2_ICODE void yp3_luks_crypt_sector(uint64_t logical_lba,
++                                       const uint8_t *in512, uint8_t *out512,
++                                       bool encrypt)
++{
++    luks2_xts_crypt_sector(&luks_xts, logical_lba + vault_iv_tweak,
++                           in512, out512, encrypt);
++}
++
++/* ------------------------------------------------------------------ */
++/* Vault key & lifecycle management                                    */
++
++bool yp3_vault_is_unlocked(void)
++{
++    return vault_active && !vault_raw_usb && vault_volume >= 0;
++}
++
++bool yp3_luks_get_vault_state(struct yp3_vault_state *out)
++{
++    if (!out)
++        return false;
++    memset(out, 0, sizeof(*out));
++    out->volume = -1;
++    if (!vault_active)
++        return false;
++    out->active = vault_active;
++    out->volume = vault_volume;
++    out->part_index = vault_part_index;
++    out->part_start_lba = vault_part_start_lba;
++    out->part_sectors = vault_part_sectors;
++    out->data_phys_start = vault_phys_start;
++    out->data_phys_end = vault_phys_end;
++    memcpy(out->uuid, vault_uuid, sizeof(out->uuid));
++    return true;
++}
++
++void yp3_luks_install_vault_key(uint8_t part_index,
++                                uint64_t part_start_lba,
++                                uint64_t part_sectors,
++                                const struct luks2_unlock_result *res)
++{
++    luks2_xts_set_key(&luks_xts, res->master_key);
++    vault_part_index = part_index;
++    vault_part_start_lba = part_start_lba;
++    vault_part_sectors = part_sectors;
++    vault_phys_start = part_start_lba + res->data_offset_lba;
++    uint64_t part_end = part_start_lba + part_sectors;
++    uint64_t card_end = (uint64_t)yp3_sd_total_sectors();
++    vault_phys_end = part_end < card_end ? part_end : card_end;
++    vault_iv_tweak = res->iv_tweak_base;
++    memcpy(vault_uuid, res->uuid, sizeof(vault_uuid));
++    vault_volume = -1;
++    vault_raw_usb = false;
++    vault_active = (vault_phys_start < vault_phys_end);
++}
++
++void yp3_luks_set_vault_volume(int volume)
++{
++    vault_volume = volume;
++}
++
++void yp3_luks_clear_keys(void)
++{
++    vault_active = false;
++    vault_volume = -1;
++    vault_part_index = 0u;
++    vault_part_start_lba = 0u;
++    vault_part_sectors = 0u;
++    vault_phys_start = 0u;
++    vault_phys_end = 0u;
++    vault_iv_tweak = 0u;
++    luks2_memzero(&luks_xts, sizeof(luks_xts));
++    luks2_memzero(vault_uuid, sizeof(vault_uuid));
++}
++
++void yp3_luks_on_usb_connect(void)
++{
++    /* Lock and scrub Vault keys before exposing raw SD partitions over USB. */
++    yp3_luks_clear_keys();
++    vault_raw_usb = true;
++}
++
++void yp3_luks_on_usb_disconnect(void)
++{
++    vault_raw_usb = false;
++}
++
++/* ------------------------------------------------------------------ */
++/* Hardware entropy helpers (1 us timer + ADC + SD CID)                */
++
++void yp3_luks_hw_entropy_seed(struct luks2_blake2b_ctx *b2b,
++                              const void *extra, size_t extra_len)
++{
++    uint64_t now = 0;
++    sl6801_counter64(&now);
++    luks2_blake2b_update(b2b, &now, sizeof(now));
++
++    tCardInfo *ci = card_get_info_target(0);
++    if (ci)
++        luks2_blake2b_update(b2b, ci->cid, sizeof(ci->cid));
++
++    if (extra && extra_len > 0u)
++        luks2_blake2b_update(b2b, extra, extra_len);
++
++    for (int i = 0; i < 64; i++) {
++        uint32_t sample = REG(ADC_KEY_SAMPLE);
++        sl6801_counter64(&now);
++        uint32_t pair[2] = { sample, (uint32_t)now };
++        luks2_blake2b_update(b2b, pair, sizeof(pair));
++        sl6801_udelay(50u);
++    }
++}
++
++void yp3_luks_hw_entropy_event(struct luks2_blake2b_ctx *b2b, long btn_ev)
++{
++    uint64_t now = 0;
++    sl6801_counter64(&now);
++    uint32_t rec[4] = {
++        (uint32_t)now,
++        (uint32_t)(now >> 32),
++        REG(ADC_KEY_SAMPLE),
++        (uint32_t)btn_ev
++    };
++    luks2_blake2b_update(b2b, rec, sizeof(rec));
 +}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2-yp3.h b/firmware/target/arm/sl6801/yp3/luks2-yp3.h
 new file mode 100644
-index 00000000..887ed176
+index 00000000..9aa503bb
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2-yp3.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,63 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
-+ * SL6801 (YP3) LUKS2 full-disk encryption target integration.
++ * SL6801 (YP3) userspace LUKS2 Vault partition integration.
 + */
 +#ifndef YP3_LUKS2_H
 +#define YP3_LUKS2_H
 +
 +#include <stdbool.h>
++#include <stddef.h>
 +#include <stdint.h>
 +
-+enum yp3_luks_boot_rc {
-+    YP3_LUKS_BOOT_OK  = 0,  /* Ready to mount (plain or unlocked LUKS2) */
-+    YP3_LUKS_BOOT_USB = 1   /* User requested raw USB Mass Storage at lock screen */
++#include "luks2_format.h"
++
++struct yp3_vault_state {
++    bool active;
++    int volume;               /* mounted Rockbox volume index, or -1 */
++    uint8_t part_index;       /* 0-based partition index */
++    uint64_t part_start_lba;  /* physical start LBA of LUKS2 partition */
++    uint64_t part_sectors;    /* physical sector count of LUKS2 partition */
++    uint64_t data_phys_start; /* physical start LBA of ciphertext data area */
++    uint64_t data_phys_end;   /* physical end LBA (exclusive) */
++    char uuid[40];
 +};
 +
-+/* Called in apps/main.c between storage_init() and disk_mount_all(). */
-+enum yp3_luks_boot_rc yp3_luks_boot(void);
++/* Userspace Vault app entry point (implemented in apps/yp3_vault.c). */
++int yp3_vault_screen(void);
++
++/* True when the encrypted Vault partition is unlocked and mounted. */
++bool yp3_vault_is_unlocked(void);
++
++/* Snapshot current unlocked Vault state (returns false if locked). */
++bool yp3_luks_get_vault_state(struct yp3_vault_state *out);
++
++/* Install unlocked key + partition window (called by apps/yp3_vault.c). */
++void yp3_luks_install_vault_key(uint8_t part_index,
++                                uint64_t part_start_lba,
++                                uint64_t part_sectors,
++                                const struct luks2_unlock_result *res);
++void yp3_luks_set_vault_volume(int volume);
 +
 +/* Hot-path hooks called by sd-yp3.c (under sd_mutex). */
-+uint64_t yp3_luks_data_lba(void);
++bool yp3_luks_range_overlaps_vault(uint64_t phys_start, uint32_t count);
++bool yp3_luks_sector_in_vault(uint64_t phys_lba, uint64_t *logical_lba_out);
 +void yp3_luks_crypt_sector(uint64_t logical_lba,
 +                           const uint8_t *in512, uint8_t *out512,
 +                           bool encrypt);
 +
-+/* Raw SD helpers provided by sd-yp3.c (always bypass XTS & offset). */
++/* Raw SD helpers provided by sd-yp3.c (always bypass XTS). */
 +int yp3_sd_raw_read(uint32_t lba, uint32_t count, void *buf);
 +int yp3_sd_raw_write(uint32_t lba, uint32_t count, const void *buf);
 +uint32_t yp3_sd_total_sectors(void);
-+void yp3_sd_update_numblocks(uint32_t logical_sectors);
 +
-+/* Called by firmware/usb.c usb_slave_mode() on USB connect/disconnect. */
-+void yp3_luks_set_raw_mode(bool raw_usb);
++/* Hardware entropy seed helper for on-device LUKS2 creation. */
++void yp3_luks_hw_entropy_seed(struct luks2_blake2b_ctx *b2b,
++                              const void *extra, size_t extra_len);
++void yp3_luks_hw_entropy_event(struct luks2_blake2b_ctx *b2b, long btn_ev);
 +
-+/* True while still at boot lock screen (USB disconnect must not mount). */
-+bool yp3_luks_is_locked(void);
++/* USB Mass Storage and shutdown lifecycle hooks. */
++void yp3_luks_on_usb_connect(void);
++void yp3_luks_on_usb_disconnect(void);
++void yp3_luks_clear_keys(void);
 +
 +#endif /* YP3_LUKS2_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_crypto.c b/firmware/target/arm/sl6801/yp3/luks2_crypto.c
@@ -3078,10 +4187,10 @@ index 00000000..a4e21a13
 +#endif /* YP3_LUKS2_CRYPTO_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.c b/firmware/target/arm/sl6801/yp3/luks2_format.c
 new file mode 100644
-index 00000000..29282683
+index 00000000..d81f9c8b
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.c
-@@ -0,0 +1,1823 @@
+@@ -0,0 +1,2147 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -3140,6 +4249,11 @@ index 00000000..29282683
 +{
 +    return  (uint32_t)p[0]        | ((uint32_t)p[1] << 8) |
 +           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t get_le64(const uint8_t *p)
++{
++    return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4u) << 32);
 +}
 +
 +static inline void put_le16(uint8_t *p, uint16_t v)
@@ -4905,12 +6019,331 @@ index 00000000..29282683
 +    }
 +    return false;
 +}
++
++/* ------------------------------------------------------------------ */
++/* MBR / GPT partition scanner for userspace LUKS2 Vault partitions    */
++
++static bool sector_looks_like_fat(const uint8_t s[512])
++{
++    if (s[510] != 0x55u || s[511] != 0xaau)
++        return false;
++    uint16_t bps = get_le16(s + 11u);
++    uint8_t spc = s[13];
++    if (bps != 512u || spc == 0u || (spc & (spc - 1u)) != 0u)
++        return false;
++    if (memcmp(s + 82u, "FAT32", 5u) == 0 ||
++        memcmp(s + 54u, "FAT16", 5u) == 0 ||
++        memcmp(s + 54u, "FAT12", 5u) == 0 ||
++        memcmp(s + 54u, "FAT  ", 5u) == 0)
++        return true;
++    return false;
++}
++
++static void inspect_partition_entry(luks2_io_fn io, void *io_ctx,
++                                    uint64_t total_sectors,
++                                    uint8_t idx, uint64_t start, uint64_t size,
++                                    struct luks2_part_scan *out)
++{
++    if (start == 0u || size == 0u || start >= total_sectors ||
++        size > total_sectors - start)
++        return;
++
++    uint8_t sec[512];
++    if (io(io_ctx, start, 1u, sec, false) != 0)
++        return;
++
++    if (luks2_is_magic_sector(sec)) {
++        if (!out->has_luks) {
++            out->has_luks = true;
++            out->luks_part_index = idx;
++            out->luks_start_lba = start;
++            out->luks_sectors = size;
++        }
++        return;
++    }
++
++    if (idx >= 1u && size >= LUKS2_MIN_VAULT_SECTORS && !out->has_candidate) {
++        out->has_candidate = true;
++        out->cand_part_index = idx;
++        out->cand_start_lba = start;
++        out->cand_sectors = size;
++        out->cand_is_fat = sector_looks_like_fat(sec);
++    }
++}
++
++int luks2_scan_partitions(luks2_io_fn io, void *io_ctx,
++                          uint64_t total_sectors,
++                          struct luks2_part_scan *out)
++{
++    if (!io || !out || total_sectors < 2u)
++        return LUKS2_ERR_INVALID_ARG;
++
++    memset(out, 0, sizeof(*out));
++
++    uint8_t sec0[512];
++    if (io(io_ctx, 0u, 1u, sec0, false) != 0)
++        return LUKS2_ERR_IO;
++
++    if (sec0[510] != 0x55u || sec0[511] != 0xaau)
++        return LUKS2_OK;
++
++    bool is_gpt = false;
++    for (uint8_t i = 0u; i < 4u; i++) {
++        const uint8_t *e = sec0 + 0x1beu + (size_t)i * 16u;
++        if (e[4] == 0xeeu) {
++            is_gpt = true;
++            break;
++        }
++    }
++
++    if (is_gpt) {
++        uint8_t hdr[512];
++        if (io(io_ctx, 1u, 1u, hdr, false) != 0)
++            return LUKS2_ERR_IO;
++        if (memcmp(hdr, "EFI PART", 8u) != 0)
++            return LUKS2_OK;
++
++        uint64_t entries_lba = get_le64(hdr + 72u);
++        uint32_t num_entries = get_le32(hdr + 80u);
++        uint32_t entry_size = get_le32(hdr + 84u);
++        if (entry_size < 128u || entry_size > 512u || (512u % entry_size) != 0u)
++            return LUKS2_OK;
++        if (num_entries > 16u)
++            num_entries = 16u;
++
++        uint32_t per_sec = 512u / entry_size;
++        uint8_t cur_sec_buf[512];
++        uint64_t loaded_lba = UINT64_MAX;
++        uint8_t valid_idx = 0u;
++
++        for (uint32_t i = 0u; i < num_entries; i++) {
++            uint64_t lba = entries_lba + (uint64_t)(i / per_sec);
++            if (lba >= total_sectors)
++                break;
++            if (lba != loaded_lba) {
++                if (io(io_ctx, lba, 1u, cur_sec_buf, false) != 0)
++                    return LUKS2_ERR_IO;
++                loaded_lba = lba;
++            }
++            const uint8_t *pe = cur_sec_buf + (size_t)(i % per_sec) * entry_size;
++            bool empty = true;
++            for (size_t b = 0u; b < 16u; b++) {
++                if (pe[b] != 0u) {
++                    empty = false;
++                    break;
++                }
++            }
++            if (empty)
++                continue;
++
++            uint64_t first_lba = get_le64(pe + 32u);
++            uint64_t last_lba = get_le64(pe + 40u);
++            if (first_lba > 0u && last_lba >= first_lba) {
++                inspect_partition_entry(io, io_ctx, total_sectors,
++                                        valid_idx, first_lba,
++                                        last_lba - first_lba + 1u, out);
++            }
++            if (valid_idx < 255u)
++                valid_idx++;
++        }
++        return LUKS2_OK;
++    }
++
++    if (sector_looks_like_fat(sec0))
++        return LUKS2_OK;
++
++    bool has_any_part = false;
++    uint8_t free_slot = 0xffu;
++    uint64_t max_end = LUKS2_MBR_ALIGN_SECTORS;
++
++    for (uint8_t i = 0u; i < 4u; i++) {
++        const uint8_t *e = sec0 + 0x1beu + (size_t)i * 16u;
++        uint8_t ptype = e[4];
++        uint32_t start = get_le32(e + 8u);
++        uint32_t size = get_le32(e + 12u);
++        if (ptype == 0u && start == 0u && size == 0u) {
++            if (i >= 1u && free_slot == 0xffu)
++                free_slot = i;
++            continue;
++        }
++        has_any_part = true;
++        uint64_t end = (uint64_t)start + (uint64_t)size;
++        if (end > max_end)
++            max_end = end;
++        if (ptype == 0u || ptype == 0x05u || ptype == 0x0fu)
++            continue;
++        inspect_partition_entry(io, io_ctx, total_sectors,
++                                i, (uint64_t)start, (uint64_t)size, out);
++    }
++
++    if (has_any_part && free_slot != 0xffu) {
++        uint64_t align = LUKS2_MBR_ALIGN_SECTORS;
++        uint64_t free_start = (max_end + align - 1u) & ~(align - 1u);
++        uint64_t mbr_limit = total_sectors < 0x100000000ULL
++                             ? total_sectors : 0x100000000ULL;
++        if (free_start < mbr_limit &&
++            (mbr_limit - free_start) >= LUKS2_MIN_VAULT_SECTORS) {
++            out->has_mbr_free = true;
++            out->free_part_index = free_slot;
++            out->free_start_lba = free_start;
++            out->free_sectors = mbr_limit - free_start;
++        }
++    }
++
++    return LUKS2_OK;
++}
++
++int luks2_mbr_create_partition(luks2_io_fn io, void *io_ctx,
++                               uint64_t total_sectors,
++                               uint8_t slot_index,
++                               uint64_t start_lba,
++                               uint64_t size_sectors,
++                               uint8_t part_type)
++{
++    if (!io || slot_index < 1u || slot_index > 3u || part_type == 0u ||
++        size_sectors < LUKS2_MIN_VAULT_SECTORS ||
++        start_lba < LUKS2_MBR_ALIGN_SECTORS ||
++        start_lba >= total_sectors ||
++        size_sectors > total_sectors - start_lba ||
++        start_lba > 0xffffffffULL ||
++        size_sectors > 0xffffffffULL ||
++        start_lba + size_sectors > 0x100000000ULL)
++        return LUKS2_ERR_INVALID_ARG;
++
++    uint8_t sec0[512];
++    if (io(io_ctx, 0u, 1u, sec0, false) != 0)
++        return LUKS2_ERR_IO;
++
++    if (sec0[510] != 0x55u || sec0[511] != 0xaau || sector_looks_like_fat(sec0))
++        return LUKS2_ERR_UNSUPPORTED;
++
++    uint64_t new_end = start_lba + size_sectors;
++    for (uint8_t i = 0u; i < 4u; i++) {
++        const uint8_t *e = sec0 + 0x1beu + (size_t)i * 16u;
++        uint8_t ptype = e[4];
++        uint32_t s = get_le32(e + 8u);
++        uint32_t n = get_le32(e + 12u);
++        if (ptype == 0xeeu)
++            return LUKS2_ERR_UNSUPPORTED;
++        if (i == slot_index) {
++            if (ptype != 0u || s != 0u || n != 0u)
++                return LUKS2_ERR_INVALID_ARG;
++            continue;
++        }
++        if (ptype == 0u && s == 0u && n == 0u)
++            continue;
++        uint64_t e_start = (uint64_t)s;
++        uint64_t e_end = e_start + (uint64_t)n;
++        if (start_lba < e_end && new_end > e_start)
++            return LUKS2_ERR_INVALID_ARG;
++    }
++
++    uint8_t *dst = sec0 + 0x1beu + (size_t)slot_index * 16u;
++    memset(dst, 0, 16u);
++    dst[0] = 0x00u; /* not bootable */
++    dst[1] = 0xfeu; /* standard LBA CHS sentinel */
++    dst[2] = 0xffu;
++    dst[3] = 0xffu;
++    dst[4] = part_type;
++    dst[5] = 0xfeu;
++    dst[6] = 0xffu;
++    dst[7] = 0xffu;
++    put_le32(dst + 8u, (uint32_t)start_lba);
++    put_le32(dst + 12u, (uint32_t)size_sectors);
++
++    if (io(io_ctx, 0u, 1u, sec0, true) != 0)
++        return LUKS2_ERR_IO;
++
++    return LUKS2_OK;
++}
++
++static uint64_t unit_sectors_per_one(enum luks2_size_unit unit)
++{
++    switch (unit) {
++    case LUKS2_UNIT_KIB: return 2ULL;
++    case LUKS2_UNIT_GIB: return 2097152ULL;
++    case LUKS2_UNIT_MIB:
++    default:             return 2048ULL;
++    }
++}
++
++uint64_t luks2_size_to_sectors(uint32_t whole, uint32_t frac_hundredths,
++                               enum luks2_size_unit unit)
++{
++    if (frac_hundredths >= 100u)
++        frac_hundredths = 99u;
++    uint64_t spu = unit_sectors_per_one(unit);
++    return (uint64_t)whole * spu + ((uint64_t)frac_hundredths * spu + 50ULL) / 100ULL;
++}
++
++void luks2_sectors_to_size(uint64_t sectors, enum luks2_size_unit unit,
++                           uint32_t *out_whole, uint32_t *out_frac_hundredths)
++{
++    uint64_t spu = unit_sectors_per_one(unit);
++    /* Round to nearest hundredth of the selected unit */
++    uint64_t whole = sectors / spu;
++    uint64_t rem = sectors % spu;
++    uint64_t frac = (rem * 100ULL + spu / 2ULL) / spu;
++    if (frac >= 100ULL) {
++        whole++;
++        frac = 0ULL;
++    }
++    if (whole > 99999999ULL) {
++        whole = 99999999ULL;
++        frac = 99ULL;
++    }
++    if (out_whole)
++        *out_whole = (uint32_t)whole;
++    if (out_frac_hundredths)
++        *out_frac_hundredths = (uint32_t)frac;
++}
++
++bool luks2_parse_size_str(const char *str, enum luks2_size_unit unit,
++                          uint64_t *out_sectors)
++{
++    if (!str || !out_sectors || *str == '\0')
++        return false;
++
++    uint64_t whole = 0ULL;
++    uint64_t frac = 0ULL;
++    uint64_t frac_div = 1ULL;
++    bool seen_digit = false;
++    bool seen_dot = false;
++
++    for (const char *p = str; *p != '\0'; p++) {
++        if (*p >= '0' && *p <= '9') {
++            uint64_t d = (uint64_t)(*p - '0');
++            seen_digit = true;
++            if (!seen_dot) {
++                if (whole > 99999999ULL)
++                    return false;
++                whole = whole * 10ULL + d;
++            } else if (frac_div < 10000ULL) {
++                frac = frac * 10ULL + d;
++                frac_div *= 10ULL;
++            }
++        } else if (*p == '.' && !seen_dot) {
++            seen_dot = true;
++        } else {
++            return false;
++        }
++    }
++
++    if (!seen_digit)
++        return false;
++
++    uint64_t spu = unit_sectors_per_one(unit);
++    uint64_t base = whole * spu;
++    uint64_t extra = (frac * spu + frac_div / 2ULL) / frac_div;
++    *out_sectors = base + extra;
++    return true;
++}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.h b/firmware/target/arm/sl6801/yp3/luks2_format.h
 new file mode 100644
-index 00000000..55b68be9
+index 00000000..823085ae
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.h
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,294 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -4944,10 +6377,11 @@ index 00000000..55b68be9
 +#define LUKS2_DATA_OFFSET_LBA   (LUKS2_DATA_OFFSET_BYTES / 512u) /* 8192 */
 +#define LUKS2_KEYSLOTS_SIZE     (LUKS2_DATA_OFFSET_BYTES - LUKS2_KEYSLOTS_OFFSET)
 +#define LUKS2_KEYSLOT0_SIZE     131072u                          /* 256 sectors */
-+#define LUKS2_DEFAULT_MEM_KIB   256u
-+#define LUKS2_DEFAULT_TIME      12u
++#define LUKS2_DEFAULT_MEM_KIB   128u
++#define LUKS2_DEFAULT_TIME      24u
 +#define LUKS2_DEFAULT_DIGEST_IT 1000u
 +#define LUKS2_DEFAULT_STRIPES   4000u
++#define LUKS2_MIN_VAULT_SECTORS (LUKS2_DATA_OFFSET_LBA + 66600u) /* 4 MiB hdr + min FAT32 */
 +
 +#define LUKS2_MAX_KEYSLOTS      4u
 +#define LUKS2_MAX_DIGESTS       2u
@@ -5096,6 +6530,66 @@ index 00000000..55b68be9
 +                       const char *volume_label,
 +                       uint8_t *scratch_buf, size_t scratch_bytes,
 +                       luks2_progress_fn progress_cb, void *progress_ctx);
++
++/* ------------------------------------------------------------------ */
++/* MBR / GPT partition scanner & on-device MBR Vault provisioning      */
++
++#define LUKS2_DEFAULT_VAULT_MIB  512u
++#define LUKS2_MBR_ALIGN_SECTORS  2048u /* 1 MiB partition alignment */
++
++enum luks2_size_unit {
++    LUKS2_UNIT_KIB = 0,
++    LUKS2_UNIT_MIB = 1,
++    LUKS2_UNIT_GIB = 2
++};
++
++struct luks2_part_scan {
++    bool has_luks;            /* true if an existing LUKS2 partition was found */
++    uint8_t luks_part_index;  /* 0-based partition index (typically 1 = Part 2) */
++    uint64_t luks_start_lba;
++    uint64_t luks_sectors;
++
++    bool has_candidate;       /* first non-zero, non-LUKS2 secondary partition */
++    uint8_t cand_part_index;  /* >= 1 (never Partition 0 / system partition) */
++    uint64_t cand_start_lba;
++    uint64_t cand_sectors;
++    bool cand_is_fat;         /* true if candidate already has FAT BPB signature */
++
++    bool has_mbr_free;        /* MBR (non-GPT) has empty slot >= 1 & free tail */
++    uint8_t free_part_index;  /* first empty MBR slot (1..3) */
++    uint64_t free_start_lba;  /* 1 MiB aligned start LBA after existing parts */
++    uint64_t free_sectors;    /* available sectors in [free_start_lba, limit) */
++};
++
++/*
++ * Scan MBR (or GPT when protective MBR type 0xEE is present) for a LUKS2
++ * partition, an existing secondary partition, and/or unallocated MBR space.
++ */
++int luks2_scan_partitions(luks2_io_fn io, void *io_ctx,
++                          uint64_t total_sectors,
++                          struct luks2_part_scan *out);
++
++/*
++ * Write a new primary MBR partition entry into empty slot_index (1..3) with
++ * overlap and bounds checks. Never modifies slot 0 or superfloppy/GPT disks.
++ */
++int luks2_mbr_create_partition(luks2_io_fn io, void *io_ctx,
++                               uint64_t total_sectors,
++                               uint8_t slot_index,
++                               uint64_t start_lba,
++                               uint64_t size_sectors,
++                               uint8_t part_type);
++
++/*
++ * Exact fixed-point size conversion between (whole + frac_hundredths / 100)
++ * in KiB/MiB/GiB and 512-byte sectors.
++ */
++uint64_t luks2_size_to_sectors(uint32_t whole, uint32_t frac_hundredths,
++                               enum luks2_size_unit unit);
++void luks2_sectors_to_size(uint64_t sectors, enum luks2_size_unit unit,
++                           uint32_t *out_whole, uint32_t *out_frac_hundredths);
++bool luks2_parse_size_str(const char *str, enum luks2_size_unit unit,
++                          uint64_t *out_sectors);
 +
 +/* ------------------------------------------------------------------ */
 +/* Peak-mask chord input state machine (zero stagger sensitivity)      */
@@ -6895,7 +8389,7 @@ index 00000000..cc616be1
 +
 +#endif /* YP3_LUKS2_WORDS_H */
 diff --git a/firmware/target/arm/sl6801/yp3/sd-yp3.c b/firmware/target/arm/sl6801/yp3/sd-yp3.c
-index 1ecc5844..f6066999 100644
+index 1ecc5844..0486f091 100644
 --- a/firmware/target/arm/sl6801/yp3/sd-yp3.c
 +++ b/firmware/target/arm/sl6801/yp3/sd-yp3.c
 @@ -20,6 +20,9 @@
@@ -6908,21 +8402,10 @@ index 1ecc5844..f6066999 100644
  
  /* ------------------------------------------------------------------ */
  /* SD host controller at 0x40003000. Facts
-@@ -858,12 +861,120 @@ int sd_init(void)
-     return 0;
+@@ -865,6 +868,103 @@ static bool request_ok(sector_t start, int count, const void *buffer)
+     return start < card_sectors && (uint64_t)count <= card_sectors - start;
  }
  
--static bool request_ok(sector_t start, int count, const void *buffer)
-+static bool request_ok(sector_t start, int count, const void *buffer,
-+                       uint64_t lba_off)
- {
-     if (!buffer || count <= 0 || (unsigned)count > FAT_MAX_TRANSFER_SIZE)
-         return false;
--    return start < card_sectors && (uint64_t)count <= card_sectors - start;
-+    uint64_t limit = (lba_off < card_sectors) ? (card_sectors - lba_off) : 0u;
-+    return start < limit && (uint64_t)count <= limit - start;
-+}
-+
 +static int raw_read_locked(uint32_t phys_start, uint32_t count, uint8_t *out)
 +{
 +    int rc = 0;
@@ -6967,15 +8450,6 @@ index 1ecc5844..f6066999 100644
 +uint32_t yp3_sd_total_sectors(void)
 +{
 +    return card_sectors;
-+}
-+
-+void yp3_sd_update_numblocks(uint32_t logical_sectors)
-+{
-+    if (sd_state != STATE_READY)
-+        return;
-+    mutex_lock(&sd_mutex);
-+    card_info.numblocks = logical_sectors;
-+    mutex_unlock(&sd_mutex);
 +}
 +
 +int yp3_sd_raw_read(uint32_t lba, uint32_t count, void *buf)
@@ -7026,30 +8500,23 @@ index 1ecc5844..f6066999 100644
 +    }
 +    mutex_unlock(&sd_mutex);
 +    return rc ? -EIO : 0;
- }
++}
 +#endif
- 
++
  int sd_read_sectors(IF_MD(int drive,) sector_t start, int count, void *buffer)
  {
-@@ -874,7 +985,12 @@ int sd_read_sectors(IF_MD(int drive,) sector_t start, int count, void *buffer)
- #endif
-     if (sd_state != STATE_READY)
-         return -ENODEV;
--    if (!request_ok(start, count, buffer))
-+#ifdef HAVE_YP3_LUKS2
-+    uint64_t lba_off = yp3_luks_data_lba();
-+#else
-+    uint64_t lba_off = 0u;
+     uint8_t *out = buffer;
+@@ -884,23 +984,37 @@ int sd_read_sectors(IF_MD(int drive,) sector_t start, int count, void *buffer)
+     sd_busy = true;
+ #ifdef YP3_DEV
+     uint32_t t0 = sl6801_us();
 +#endif
-+    if (!request_ok(start, count, buffer, lba_off))
-         return -EINVAL;
-     mutex_lock(&sd_mutex);
-     if (sd_state != STATE_READY) {
-@@ -887,20 +1003,29 @@ int sd_read_sectors(IF_MD(int drive,) sector_t start, int count, void *buffer)
++#ifdef HAVE_YP3_LUKS2
++    bool check_vault = yp3_luks_range_overlaps_vault((uint64_t)start, (uint32_t)count);
  #endif
      for (int i = 0; i < count && rc == 0; ) {
          unsigned n;
-+        uint32_t phys_lba = (uint32_t)(lba_off + start + (uint64_t)i);
++        uint32_t phys_lba = (uint32_t)start + (uint32_t)i;
          if ((uintptr_t)out & 3u) {
              n = MIN((unsigned)(count - i), BOUNCE_BLOCKS);
 -            rc = dma_transfer((uint32_t)start + i, (uint8_t *)bounce, n,
@@ -7063,11 +8530,13 @@ index 1ecc5844..f6066999 100644
 +            rc = dma_transfer(phys_lba, out, n, false);
          }
 +#ifdef HAVE_YP3_LUKS2
-+        if (rc == 0 && lba_off != 0u) {
++        if (rc == 0 && check_vault) {
 +            for (unsigned j = 0; j < n; j++) {
-+                uint8_t *sec = out + j * SD_BLOCK_SIZE;
-+                yp3_luks_crypt_sector((uint64_t)start + (uint64_t)i + j,
-+                                      sec, sec, false);
++                uint64_t logical_lba = 0u;
++                if (yp3_luks_sector_in_vault((uint64_t)phys_lba + j, &logical_lba)) {
++                    uint8_t *sec = out + j * SD_BLOCK_SIZE;
++                    yp3_luks_crypt_sector(logical_lba, sec, sec, false);
++                }
 +            }
 +        }
 +#endif
@@ -7079,33 +8548,29 @@ index 1ecc5844..f6066999 100644
                          (unsigned long)REG(SD_EVENT),
                          (unsigned long)REG(SD_DMA_CTRL),
                          (unsigned long)REG(SD_DMA_STATUS));
-@@ -935,7 +1060,12 @@ int sd_write_sectors(IF_MD(int drive,) sector_t start, int count,
- #endif
-     if (sd_state != STATE_READY)
-         return -ENODEV;
--    if (!request_ok(start, count, buffer))
-+#ifdef HAVE_YP3_LUKS2
-+    uint64_t lba_off = yp3_luks_data_lba();
-+#else
-+    uint64_t lba_off = 0u;
+@@ -945,21 +1059,41 @@ int sd_write_sectors(IF_MD(int drive,) sector_t start, int count,
+     sd_busy = true;
+ #ifdef YP3_DEV
+     uint32_t t0 = sl6801_us();
 +#endif
-+    if (!request_ok(start, count, buffer, lba_off))
-         return -EINVAL;
-     mutex_lock(&sd_mutex);
-     if (sd_state != STATE_READY) {
-@@ -948,18 +1078,31 @@ int sd_write_sectors(IF_MD(int drive,) sector_t start, int count,
++#ifdef HAVE_YP3_LUKS2
++    bool check_vault = yp3_luks_range_overlaps_vault((uint64_t)start, (uint32_t)count);
  #endif
      for (int i = 0; i < count && rc == 0; ) {
          unsigned n;
-+        uint32_t phys_lba = (uint32_t)(lba_off + start + (uint64_t)i);
++        uint32_t phys_lba = (uint32_t)start + (uint32_t)i;
 +#ifdef HAVE_YP3_LUKS2
-+        if (lba_off != 0u) {
++        if (check_vault) {
 +            n = MIN((unsigned)(count - i), BOUNCE_BLOCKS);
 +            uint8_t *dst = (uint8_t *)bounce;
 +            for (unsigned j = 0; j < n; j++) {
-+                yp3_luks_crypt_sector((uint64_t)start + (uint64_t)i + j,
-+                                      in + j * SD_BLOCK_SIZE,
-+                                      dst + j * SD_BLOCK_SIZE, true);
++                uint64_t logical_lba = 0u;
++                const uint8_t *src = in + j * SD_BLOCK_SIZE;
++                uint8_t *out_sec = dst + j * SD_BLOCK_SIZE;
++                if (yp3_luks_sector_in_vault((uint64_t)phys_lba + j, &logical_lba))
++                    yp3_luks_crypt_sector(logical_lba, src, out_sec, true);
++                else
++                    memcpy(out_sec, src, SD_BLOCK_SIZE);
 +            }
 +            rc = dma_transfer(phys_lba, dst, n, true);
 +        } else
@@ -7129,7 +8594,7 @@ index 1ecc5844..f6066999 100644
                          (unsigned long)REG(SD_STATUS));
  #endif
 diff --git a/firmware/usb.c b/firmware/usb.c
-index b5b55651..673971ef 100644
+index b5b55651..53021e2e 100644
 --- a/firmware/usb.c
 +++ b/firmware/usb.c
 @@ -268,6 +268,10 @@ static inline void usb_configure_drivers(int for_state)
@@ -7143,68 +8608,19 @@ index b5b55651..673971ef 100644
  static inline void usb_slave_mode(bool on)
  {
      int rc;
-@@ -275,9 +279,17 @@ static inline void usb_slave_mode(bool on)
+@@ -275,9 +279,15 @@ static inline void usb_slave_mode(bool on)
      if(on)
      {
          disk_unmount_all();
 +#ifdef HAVE_YP3_LUKS2
-+        yp3_luks_set_raw_mode(true);
++        yp3_luks_on_usb_connect();
 +#endif
      }
      else
      {
 +#ifdef HAVE_YP3_LUKS2
-+        yp3_luks_set_raw_mode(false);
-+        if (yp3_luks_is_locked())
-+            return;
++        yp3_luks_on_usb_disconnect();
 +#endif
          /* Entered exclusive mode */
          rc = disk_mount_all();
          if(rc <= 0) /* no partition */
-@@ -486,6 +498,11 @@ static void NORETURN_ATTR usb_thread(void)
-             if(button_status() & ~USBPOWER_BTN_IGNORE) {
-                 usb_power_only = !usb_power_only;
-             }
-+#ifdef HAVE_YP3_LUKS2
-+            /* Boot raw USB mode enters via Hold Up; never flip to charge-only. */
-+            if (yp3_luks_is_locked())
-+                usb_power_only = false;
-+#endif
- #endif
- 
- #ifndef USB_DETECT_BY_REQUEST
-@@ -664,10 +681,11 @@ void usb_firewire_connect_event(void)
- 
- #else /* !USB_STATUS_BY_EVENT */
- 
-+static int usb_countdown = -1;
-+static int last_usb_status = USB_EXTRACTED;
-+
- static void usb_tick(void)
- {
--    static int usb_countdown = -1;
--    static int last_usb_status = USB_EXTRACTED;
- #ifdef USB_FIREWIRE_HANDLING
-     static int firewire_countdown = -1;
-     static int last_firewire_status = false;
-@@ -730,6 +748,20 @@ void usb_start_monitoring(void)
- {
-     usb_monitor_enabled = true;
- }
-+#ifdef HAVE_YP3_LUKS2
-+void usb_stop_monitoring(void)
-+{
-+    int oldstatus = disable_irq_save();
-+    usb_monitor_enabled = false;
-+    usb_countdown = -1;
-+    last_usb_status = USB_EXTRACTED;
-+    restore_irq(oldstatus);
-+
-+    queue_post(&usb_queue, USB_EXTRACTED, 0);
-+    for (int i = 0; i < 100 && (!queue_empty(&usb_queue) || usb_state != USB_EXTRACTED); i++)
-+        sleep(1);
-+}
-+#endif
- #endif /* USB_STATUS_BY_EVENT */
- 
- void usb_acknowledge(long id, intptr_t seqnum)

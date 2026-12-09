@@ -587,7 +587,8 @@ let
       Usage: ${name} [OPTIONS]
 
       Flash ${firmware.pname} to a Smartlink SL6801 (Rockbox YP3) and install
-      /.rockbox onto its SD card (plain FAT32 or LUKS2).
+      /.rockbox onto Partition 1 of its SD card (plain FAT32, with optional
+      Partition 2 LUKS2 Vault, or legacy full-disk LUKS2).
 
       Firmware image:
         Size:   $FW_IMAGE_SIZE bytes (flash offset 0xe000)
@@ -823,10 +824,8 @@ let
         start_ts="$(date +%s)"
         if ! dev="$(find_rockbox_block_dev)"; then
           echo ""
-          echo "==> Step 2: Unlock the player and expose USB Mass Storage (1209:0001)"
-          echo "    - Keep the USB cable connected."
-          echo "    - On the player, enter your knock and passphrase (or hold Up on LOCKED"
-          echo "      for Raw USB Mode)."
+          echo "==> Step 2: Expose Rockbox USB Mass Storage (1209:0001)"
+          echo "    - Keep the USB cable connected while Rockbox boots."
           echo "    - Waiting for Rockbox USB storage (1209:0001) with media present..."
           while ! dev="$(find_rockbox_block_dev)"; do
             if [[ "$TIMEOUT" -gt 0 ]]; then

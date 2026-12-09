@@ -37,9 +37,20 @@ pkgs.stdenv.mkDerivation {
       work/luks2_crypto.c work/luks2_format.c work/luks2_words.c work/test_luks2.c \
       -o work/test_luks2
 
-    # 1. Create a real Linux cryptsetup LUKS2 image with a 7-word (77-bit)
-    #    hyphen-separated passphrase and verify our embedded code unlocks it.
+    # 1. Create real Linux cryptsetup LUKS2 images (128 KiB userspace default and
+    #    256 KiB high-memory) with a 7-word (77-bit) hyphen-separated passphrase
+    #    and verify our embedded code unlocks both.
     PASS7="coral-maple-orbit-velvet-spark-lunar-cedar"
+    truncate -s 32M work/ref-luks2-128k.img
+    printf '%s' "$PASS7" | cryptsetup luksFormat --batch-mode --type luks2 \
+      --cipher aes-xts-plain64 --key-size 256 --sector-size 512 \
+      --pbkdf argon2id --pbkdf-memory 128 --pbkdf-parallel 1 --pbkdf-force-iterations 4 \
+      --luks2-metadata-size 16k --luks2-keyslots-size 256k \
+      --offset 8192 --hash sha256 \
+      --key-file - work/ref-luks2-128k.img
+
+    ASAN_OPTIONS=detect_leaks=0 ./work/test_luks2 --unlock work/ref-luks2-128k.img "$PASS7"
+
     truncate -s 32M work/ref-luks2.img
     printf '%s' "$PASS7" | cryptsetup luksFormat --batch-mode --type luks2 \
       --cipher aes-xts-plain64 --key-size 256 --sector-size 512 \

@@ -275,7 +275,7 @@ static void test_format_for_cryptsetup(const char *img_path,
     struct luks2_unlock_result fmt_res;
     int rc = luks2_format(file_io, &fb, total_sec,
                           (const uint8_t *)pass, strlen(pass),
-                          seed, 256u, 4u, &knock, &amem, scratch,
+                          seed, LUKS2_DEFAULT_MEM_KIB, 4u, &knock, &amem, scratch,
                           NULL, NULL, &fmt_res);
     assert(rc == LUKS2_OK);
     assert(fmt_res.data_offset_lba == LUKS2_DATA_OFFSET_LBA);
@@ -630,12 +630,305 @@ static void test_bip39_fuzzy_trie_and_shuffle(void)
     printf("OK: BIP-39 SHA-256, fuzzy trie (exact/swap/typo/ins/del), & 7-word shuffle (%s)\n", s0);
 }
 
+/* ------------------------------------------------------------------ */
+/* 7. MBR & GPT partition scanner + partition-offset LUKS2 Vault      */
+
+struct part_slice {
+    struct file_blk *fb;
+    uint64_t start_lba;
+    uint64_t sectors;
+};
+
+static int part_slice_io(void *ctx, uint64_t lba, uint32_t count,
+                         void *buf, bool write)
+{
+    struct part_slice *ps = (struct part_slice *)ctx;
+    if (lba + count > ps->sectors)
+        return -1;
+    return file_io(ps->fb, ps->start_lba + lba, count, buf, write);
+}
+
+static void wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void wr_le64(uint8_t *p, uint64_t v)
+{
+    wr_le32(p, (uint32_t)(v & 0xffffffffu));
+    wr_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static void test_vault_partition_scanner(void)
+{
+    const uint64_t total_sec = 96ULL * 1024ULL * 2ULL; /* 96 MiB virtual SD */
+    const uint64_t p1_start = 2048ULL;
+    const uint64_t p1_size  = 16384ULL;                /* 8 MiB system part */
+    const uint64_t p2_start = 20480ULL;
+    const uint64_t p2_size  = 81920ULL;                /* 40 MiB vault part */
+
+    FILE *fp = tmpfile();
+    assert(fp != NULL);
+    assert(fseek(fp, (long)(total_sec * 512ULL - 1ULL), SEEK_SET) == 0);
+    assert(fputc(0, fp) == 0);
+    fflush(fp);
+
+    struct file_blk fb = { fp, total_sec };
+
+    /* Build MBR with Partition 1 (FAT32) + Partition 2 (unformatted 0x83) */
+    uint8_t mbr[512];
+    memset(mbr, 0, sizeof(mbr));
+    mbr[0x1beu + 4u] = 0x0cu;
+    wr_le32(mbr + 0x1beu + 8u, (uint32_t)p1_start);
+    wr_le32(mbr + 0x1beu + 12u, (uint32_t)p1_size);
+    mbr[0x1ceu + 4u] = 0x83u;
+    wr_le32(mbr + 0x1ceu + 8u, (uint32_t)p2_start);
+    wr_le32(mbr + 0x1ceu + 12u, (uint32_t)p2_size);
+    mbr[510] = 0x55u;
+    mbr[511] = 0xaau;
+    assert(file_io(&fb, 0u, 1u, mbr, true) == 0);
+
+    /* Stamp recognizable marker into Partition 1 sector 0 */
+    uint8_t p1_marker[512];
+    memset(p1_marker, 0x5au, sizeof(p1_marker));
+    assert(file_io(&fb, p1_start, 1u, p1_marker, true) == 0);
+
+    /* Before formatting: scanner must report candidate Part 2, no LUKS2 yet */
+    struct luks2_part_scan scan;
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(!scan.has_luks);
+    assert(scan.has_candidate);
+    assert(scan.cand_part_index == 1u);
+    assert(scan.cand_start_lba == p2_start);
+    assert(scan.cand_sectors == p2_size);
+    assert(!scan.cand_is_fat);
+
+    /* Format Partition 2 with LUKS2 (default 128 KiB Argon2id) + inner FAT32 */
+    struct part_slice p2 = { &fb, p2_start, p2_size };
+    uint8_t seed[64];
+    for (int i = 0; i < 64; i++) seed[i] = (uint8_t)(0x42u + i * 3u);
+    uint64_t *ra = calloc(16u, 1024u);
+    uint64_t *rb = calloc(127u, 1024u); /* mimics exact 127-block pluginbuf */
+    assert(ra && rb);
+    struct luks2_argon2_mem amem = { ra, 16u, rb, 127u };
+    uint8_t scratch[LUKS2_HDR_SIZE];
+
+    const char *vpass = "coral-maple-orbit-velvet-spark-lunar-cedar";
+    struct luks2_unlock_result fmt_res;
+    assert(luks2_format(part_slice_io, &p2, p2_size,
+                        (const uint8_t *)vpass, strlen(vpass),
+                        seed, LUKS2_DEFAULT_MEM_KIB, 4u, NULL, &amem,
+                        scratch, NULL, NULL, &fmt_res) == LUKS2_OK);
+
+    /* Verify Partition 1 was NOT touched at all! */
+    uint8_t p1_check[512];
+    assert(file_io(&fb, p1_start, 1u, p1_check, false) == 0);
+    assert(memcmp(p1_check, p1_marker, sizeof(p1_marker)) == 0);
+
+    /* Scanner must now discover Partition 2 as LUKS2 Vault */
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(scan.has_luks);
+    assert(scan.luks_part_index == 1u);
+    assert(scan.luks_start_lba == p2_start);
+    assert(scan.luks_sectors == p2_size);
+
+    /* Probe & unlock Partition 2 using only 127 + 16 KiB split SRAM */
+    struct luks2_header_info info;
+    assert(luks2_probe_header(part_slice_io, &p2, scratch, &info) == LUKS2_OK);
+    assert(info.max_kdf_mem_kib == LUKS2_DEFAULT_MEM_KIB);
+    struct luks2_unlock_result unl_res;
+    assert(luks2_unlock(part_slice_io, &p2, &info,
+                        (const uint8_t *)vpass, strlen(vpass),
+                        &amem, NULL, NULL, &unl_res) == LUKS2_OK);
+    assert(memcmp(fmt_res.master_key, unl_res.master_key, LUKS2_XTS_KEY_SIZE) == 0);
+
+    /* Verify GPT discovery with protective MBR (0xEE) + EFI PART */
+    memset(mbr, 0, sizeof(mbr));
+    mbr[0x1beu + 4u] = 0xeeu;
+    wr_le32(mbr + 0x1beu + 8u, 1u);
+    wr_le32(mbr + 0x1beu + 12u, (uint32_t)(total_sec - 1u));
+    mbr[510] = 0x55u;
+    mbr[511] = 0xaau;
+    assert(file_io(&fb, 0u, 1u, mbr, true) == 0);
+
+    uint8_t gpt_hdr[512];
+    memset(gpt_hdr, 0, sizeof(gpt_hdr));
+    memcpy(gpt_hdr, "EFI PART", 8u);
+    wr_le64(gpt_hdr + 72u, 2u);   /* partition entries at LBA 2 */
+    wr_le32(gpt_hdr + 80u, 4u);   /* 4 entries */
+    wr_le32(gpt_hdr + 84u, 128u); /* 128 bytes each */
+    assert(file_io(&fb, 1u, 1u, gpt_hdr, true) == 0);
+
+    uint8_t gpt_ents[512];
+    memset(gpt_ents, 0, sizeof(gpt_ents));
+    gpt_ents[0] = 0xeb; /* non-zero type GUID for entry 0 */
+    wr_le64(gpt_ents + 32u, p1_start);
+    wr_le64(gpt_ents + 40u, p1_start + p1_size - 1u);
+    gpt_ents[128] = 0xca; /* non-zero type GUID for entry 1 (LUKS2) */
+    wr_le64(gpt_ents + 128u + 32u, p2_start);
+    wr_le64(gpt_ents + 128u + 40u, p2_start + p2_size - 1u);
+    assert(file_io(&fb, 2u, 1u, gpt_ents, true) == 0);
+
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(scan.has_luks);
+    assert(scan.luks_part_index == 1u);
+    assert(scan.luks_start_lba == p2_start);
+    assert(scan.luks_sectors == p2_size);
+    assert(!scan.has_mbr_free);
+
+    free(ra);
+    free(rb);
+    fclose(fp);
+    printf("OK: MBR & GPT Vault partition scanner + partition-offset LUKS2 unlock\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* 8. On-device MBR provisioning & KiB/MiB/GiB fixed-point sizing      */
+
+static void test_mbr_provisioning_and_sizing(void)
+{
+    /* Verify default 512 MiB == 0.50 GiB == 524288 KiB == 1048576 sectors */
+    assert(LUKS2_DEFAULT_VAULT_MIB == 512u);
+    assert(luks2_size_to_sectors(512u, 0u, LUKS2_UNIT_MIB) == 1048576ULL);
+    assert(luks2_size_to_sectors(0u, 50u, LUKS2_UNIT_GIB) == 1048576ULL);
+    assert(luks2_size_to_sectors(524288u, 0u, LUKS2_UNIT_KIB) == 1048576ULL);
+
+    /* Fractional values & round-trips */
+    assert(luks2_size_to_sectors(1u, 50u, LUKS2_UNIT_GIB) == 3145728ULL);
+    assert(luks2_size_to_sectors(37u, 25u, LUKS2_UNIT_MIB) == 76288ULL);
+    assert(luks2_size_to_sectors(38000u, 50u, LUKS2_UNIT_KIB) == 76001ULL);
+
+    uint32_t w = 0u, f = 0u;
+    luks2_sectors_to_size(1048576ULL, LUKS2_UNIT_MIB, &w, &f);
+    assert(w == 512u && f == 0u);
+    luks2_sectors_to_size(1048576ULL, LUKS2_UNIT_GIB, &w, &f);
+    assert(w == 0u && f == 50u);
+    luks2_sectors_to_size(1048576ULL, LUKS2_UNIT_KIB, &w, &f);
+    assert(w == 524288u && f == 0u);
+    luks2_sectors_to_size(2097152ULL, LUKS2_UNIT_KIB, &w, &f); /* 1 GiB in KiB (7 digits) */
+    assert(w == 1048576u && f == 0u);
+
+    uint64_t parsed = 0ULL;
+    assert(luks2_parse_size_str("512", LUKS2_UNIT_MIB, &parsed) && parsed == 1048576ULL);
+    assert(luks2_parse_size_str("0.5", LUKS2_UNIT_GIB, &parsed) && parsed == 1048576ULL);
+    assert(luks2_parse_size_str("1.25", LUKS2_UNIT_GIB, &parsed) && parsed == 2621440ULL);
+    assert(luks2_parse_size_str("38000.5", LUKS2_UNIT_KIB, &parsed) && parsed == 76001ULL);
+    assert(!luks2_parse_size_str("", LUKS2_UNIT_MIB, &parsed));
+    assert(!luks2_parse_size_str(".", LUKS2_UNIT_MIB, &parsed));
+    assert(!luks2_parse_size_str("1.2.3", LUKS2_UNIT_MIB, &parsed));
+    assert(!luks2_parse_size_str("-5", LUKS2_UNIT_MIB, &parsed));
+    assert(!luks2_parse_size_str("12a", LUKS2_UNIT_MIB, &parsed));
+
+    /* Build 100 MiB virtual SD with only Partition 1 (12 MiB, unaligned end) + free tail */
+    const uint64_t total_sec = 100ULL * 1024ULL * 2ULL; /* 204800 sectors */
+    const uint64_t p1_start = 2048ULL;
+    const uint64_t p1_size  = 25000ULL; /* ends at 27048 -> aligns up to 28672 */
+    const uint64_t expect_free_start = 28672ULL;
+    const uint64_t expect_free_sectors = total_sec - expect_free_start;
+
+    FILE *fp = tmpfile();
+    assert(fp != NULL);
+    assert(fseek(fp, (long)(total_sec * 512ULL - 1ULL), SEEK_SET) == 0);
+    assert(fputc(0, fp) == 0);
+    fflush(fp);
+
+    struct file_blk fb = { fp, total_sec };
+
+    uint8_t mbr[512];
+    memset(mbr, 0, sizeof(mbr));
+    mbr[0x1beu + 4u] = 0x0cu;
+    wr_le32(mbr + 0x1beu + 8u, (uint32_t)p1_start);
+    wr_le32(mbr + 0x1beu + 12u, (uint32_t)p1_size);
+    mbr[510] = 0x55u;
+    mbr[511] = 0xaau;
+    assert(file_io(&fb, 0u, 1u, mbr, true) == 0);
+
+    uint8_t p1_marker[512];
+    memset(p1_marker, 0x3cu, sizeof(p1_marker));
+    assert(file_io(&fb, p1_start, 1u, p1_marker, true) == 0);
+
+    /* Scanner must detect unallocated MBR tail with 1 MiB alignment */
+    struct luks2_part_scan scan;
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(!scan.has_luks);
+    assert(!scan.has_candidate);
+    assert(scan.has_mbr_free);
+    assert(scan.free_part_index == 1u);
+    assert(scan.free_start_lba == expect_free_start);
+    assert(scan.free_sectors == expect_free_sectors);
+
+    /* Reject invalid provisioning requests */
+    const uint64_t vault_sec = luks2_size_to_sectors(40u, 50u, LUKS2_UNIT_MIB); /* 40.50 MiB */
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 0u, expect_free_start, vault_sec, 0x83u) == LUKS2_ERR_INVALID_ARG);
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 4u, expect_free_start, vault_sec, 0x83u) == LUKS2_ERR_INVALID_ARG);
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, p1_start + 100u, vault_sec, 0x83u) == LUKS2_ERR_INVALID_ARG);
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, expect_free_start, 1000u, 0x83u) == LUKS2_ERR_INVALID_ARG);
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, expect_free_start, expect_free_sectors + 1u, 0x83u) == LUKS2_ERR_INVALID_ARG);
+
+    /* Provision Partition 2 (40.50 MiB) cleanly */
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, expect_free_start, vault_sec, 0x83u) == LUKS2_OK);
+
+    /* Re-using occupied slot 1 must fail */
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, expect_free_start + vault_sec, vault_sec, 0x83u) == LUKS2_ERR_INVALID_ARG);
+
+    /* Partition 1 data and entry must remain completely intact */
+    uint8_t p1_check[512];
+    assert(file_io(&fb, p1_start, 1u, p1_check, false) == 0);
+    assert(memcmp(p1_check, p1_marker, sizeof(p1_marker)) == 0);
+
+    /* Format newly provisioned Partition 2 as LUKS2 and verify scan + unlock */
+    struct part_slice p2 = { &fb, expect_free_start, vault_sec };
+    uint8_t seed[64];
+    for (int i = 0; i < 64; i++) seed[i] = (uint8_t)(0x91u + i * 5u);
+    uint64_t *ra = calloc(16u, 1024u);
+    uint64_t *rb = calloc(127u, 1024u);
+    assert(ra && rb);
+    struct luks2_argon2_mem amem = { ra, 16u, rb, 127u };
+    uint8_t scratch[LUKS2_HDR_SIZE];
+
+    const char *pass = "amber-delta-flame-ivory-mango-prism-vapor";
+    struct luks2_unlock_result fmt_res, unl_res;
+    assert(luks2_format(part_slice_io, &p2, vault_sec,
+                        (const uint8_t *)pass, strlen(pass),
+                        seed, LUKS2_DEFAULT_MEM_KIB, 4u, NULL, &amem,
+                        scratch, NULL, NULL, &fmt_res) == LUKS2_OK);
+
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(scan.has_luks);
+    assert(scan.luks_part_index == 1u);
+    assert(scan.luks_start_lba == expect_free_start);
+    assert(scan.luks_sectors == vault_sec);
+
+    struct luks2_header_info info;
+    assert(luks2_probe_header(part_slice_io, &p2, scratch, &info) == LUKS2_OK);
+    assert(luks2_unlock(part_slice_io, &p2, &info,
+                        (const uint8_t *)pass, strlen(pass),
+                        &amem, NULL, NULL, &unl_res) == LUKS2_OK);
+    assert(memcmp(fmt_res.master_key, unl_res.master_key, LUKS2_XTS_KEY_SIZE) == 0);
+
+    /* Superfloppy FAT32 must NOT report has_mbr_free and must reject MBR creation */
+    assert(luks2_format_fat32(file_io, &fb, 80000ULL, "SUPERFLOPPY", NULL, 0u, NULL, NULL) == LUKS2_OK);
+    assert(luks2_scan_partitions(file_io, &fb, total_sec, &scan) == LUKS2_OK);
+    assert(!scan.has_mbr_free);
+    assert(luks2_mbr_create_partition(file_io, &fb, total_sec, 1u, expect_free_start, vault_sec, 0x83u) == LUKS2_ERR_UNSUPPORTED);
+
+    free(ra);
+    free(rb);
+    fclose(fp);
+    printf("OK: on-device MBR provisioning & KiB/MiB/GiB floating-point sizing\n");
+}
+
 int main(int argc, char **argv)
 {
     test_crypto_vectors();
     test_empty_fat32_detector();
     test_chord_state_machine();
     test_bip39_fuzzy_trie_and_shuffle();
+    test_vault_partition_scanner();
+    test_mbr_provisioning_and_sizing();
 
     if (argc >= 3 && strcmp(argv[1], "--unlock") == 0) {
         test_unlock_cryptsetup_image(argv[2], argc >= 4 ? argv[3] : "testpass");

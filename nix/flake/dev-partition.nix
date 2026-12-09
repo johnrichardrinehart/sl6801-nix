@@ -84,7 +84,7 @@
         luks2-tests = import ../checks/luks2-tests.nix {
           inherit pkgs;
           rockboxSrc = inputs.rockbox-yp3;
-          luks2Patch = ../../patches/luks2/0001-yp3-luks2-fde.patch;
+          luks2Patch = ../../patches/luks2/0001-yp3-luks2-vault.patch;
           testSrc = ../../tests/luks2/test_luks2.c;
         };
 
@@ -97,7 +97,7 @@
             ../../patches/theme/0001-cabbiev2-numeric-battery.patch
             ../../patches/reloc-plugins/0001-yp3-relocatable-plugins-background-audio.patch
             ../../patches/bg-audio-nav/0001-yp3-background-audio-navigation.patch
-            ../../patches/luks2/0001-yp3-luks2-fde.patch
+            ../../patches/luks2/0001-yp3-luks2-vault.patch
           ];
           battPatch = ../../patches/battery-ui/0001-yp3-adaptive-battery-model-and-bv-ui.patch;
           testSrc = ../../tests/batt-model/test_batt_model.c;

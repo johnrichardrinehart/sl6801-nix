@@ -274,10 +274,10 @@ diff --git a/apps/main.c b/apps/main.c
 index c5f4e077..c8a838e7 100644
 --- a/apps/main.c
 +++ b/apps/main.c
-@@ -514,6 +514,9 @@ static void init(void)
- #ifdef HAVE_YP3_LUKS2
- #include "luks2-yp3.h"
- #endif
+@@ -511,6 +511,9 @@ static void init(void)
+ 
+ #else /* ! (CONFIG_PLATFORM & PLATFORM_HOSTED) */
+ 
 +#if defined(YP3_SL6801) && !defined(SIMULATOR)
 +#include "yp3_batt_model.h"
 +#endif

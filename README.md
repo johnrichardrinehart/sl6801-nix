@@ -36,7 +36,16 @@ nix run .#deploy-yp3 -- --card-only   # wait for USB storage and install /.rockb
 nix run .#deploy-yp3 -- --boot-only   # reboot a player stuck in ROM USB mode (301a:2800) into Rockbox
 ```
 
-The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, flashes changed 4 KiB sectors via the `svc.bin` ROM service payload (working in both direct and watchdog-return ROM states), verifies firmware and bootloader sector CRC-32 checksums before reboot, and supports plain FAT32 and LUKS2 SD cards. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
+The deployer elevates with `sudo` when needed, sets and restores `usb_storage` quirks automatically, flashes changed 4 KiB sectors via the `svc.bin` ROM service payload (working in both direct and watchdog-return ROM states), verifies firmware and bootloader sector CRC-32 checksums before reboot, and installs `/.rockbox` onto Partition 1 (plain FAT32) while leaving any Partition 2 LUKS2 Vault intact. Use `flake.lib.mkRockboxYp3Deployer` to build a deployer for a custom firmware variant.
+
+## Userspace LUKS2 Vault
+
+The device boots directly from an unencrypted FAT32 Partition 1 without a boot lock screen. Optional encrypted storage lives in a secondary LUKS2 partition (for example Partition 2, minimum 36.52 MiB) that you unlock on demand from the Main Menu **Vault** app.
+
+- **On-device MBR provisioning:** Leave unallocated space after Partition 1 on an MBR SD card. Open **Vault** in the Main Menu and select **Provision Vault (Part 2)**. The size picker defaults to `512.00 MiB` (clamped to free space) and accepts floating-point values with `KiB`, `MiB`, or `GiB` prefix selection. After passphrase verification, the app writes the Partition 2 MBR entry and formats it with LUKS2 (Argon2id `m=128 KiB, t=24, p=1`, AES-128-XTS `plain64`), a 7-word BIP-39 passphrase, an optional knock gate, and an inner FAT32 filesystem.
+- **Existing secondary partition:** If Partition 2 already exists, select **Format Part 2 as Vault** in **Vault** to initialize LUKS2 and inner FAT32 on it.
+- **Host creation:** Format Partition 2 with `cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 256 --sector-size 512 --pbkdf argon2id --pbkdf-memory 128 --pbkdf-parallel 1 --pbkdf-force-iterations 24 /dev/sdX2`, open it, and run `mkfs.vfat -F 32 /dev/mapper/vault`.
+- **Unlock and lock:** Open **Vault -> Unlock Vault** to mount the decrypted partition at `/<Vault1>`. Open **Vault -> Lock Vault** to unmount `/<Vault1>` and scrub the XTS key from RAM. Entering USB Mass Storage or powering off also locks the Vault and scrubs keys from RAM.
 
 ## Background audio navigation
 
