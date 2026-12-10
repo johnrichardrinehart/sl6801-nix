@@ -151,10 +151,10 @@ index 4c4a8146..38274221 100644
  extern struct menu_item_ex root_menu_;
 diff --git a/apps/yp3_vault.c b/apps/yp3_vault.c
 new file mode 100644
-index 00000000..45dd83ba
+index 00000000..51518679
 --- /dev/null
 +++ b/apps/yp3_vault.c
-@@ -0,0 +1,2286 @@
+@@ -0,0 +1,2608 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * SL6801 (YP3) userspace LUKS2 Vault app.
@@ -773,12 +773,14 @@ index 00000000..45dd83ba
 +
 +enum word_prompt_rc {
 +    WORD_PROMPT_SUBMIT = 0,
-+    WORD_PROMPT_CANCEL = 1
++    WORD_PROMPT_CANCEL = 1,
++    WORD_PROMPT_SWITCH_MODE = 2
 +};
 +
 +static enum word_prompt_rc prompt_word_passphrase(const char *title,
 +                                                  const char *status_msg,
 +                                                  bool allow_cancel,
++                                                  bool allow_switch_mode,
 +                                                  size_t target_words,
 +                                                  struct entropy_pool *ep,
 +                                                  char out_pass[MAX_PASS_BYTES],
@@ -923,6 +925,9 @@ index 00000000..45dd83ba
 +                if (allow_cancel && plen == 0u && n_chosen == 0u &&
 +                    br.active == BUTTON_DOWN)
 +                    hlbl = "Cancel...";
++                else if (allow_switch_mode && plen == 0u && n_chosen == 0u &&
++                         br.active == BUTTON_UP)
++                    hlbl = "Custom key...";
 +                lcd_puts(0, 15, hlbl);
 +                draw_progress_bar(132, hpct);
 +            } else if (pick_mode) {
@@ -946,7 +951,10 @@ index 00000000..45dd83ba
 +                    lcd_puts(0, 16, "Hold D:Cancel");
 +                else
 +                    lcd_puts(0, 16, "Hold L:Back D:Clear");
-+                lcd_puts(0, 17, "~=fuzzy Hold U:Mask");
++                if (allow_switch_mode && plen == 0u && n_chosen == 0u)
++                    lcd_puts(0, 17, "Hold U:Custom key");
++                else
++                    lcd_puts(0, 17, "~=fuzzy Hold U:Mask");
 +                lcd_puts(0, 18, "U:AE R:FL D:MR L:SZ");
 +            }
 +            lcd_update();
@@ -1085,6 +1093,12 @@ index 00000000..45dd83ba
 +                            return WORD_PROMPT_CANCEL;
 +                        }
 +                    } else if (ev == UI_HOLD_U) {
++                        if (allow_switch_mode && plen == 0u && n_chosen == 0u) {
++                            luks2_memzero(chosen, sizeof(chosen));
++                            luks2_memzero(chosen_line, sizeof(chosen_line));
++                            button_set_power_hold(true);
++                            return WORD_PROMPT_SWITCH_MODE;
++                        }
 +                        reveal_words = !reveal_words;
 +                    } else if (ev == UI_HOLD_C) {
 +do_submit:
@@ -1104,6 +1118,265 @@ index 00000000..45dd83ba
 +                        }
 +                    }
 +                }
++            }
++            raw = button_get(false);
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Custom Alphanumeric + Hyphen Passphrase Entry (a-z, A-Z, 0-9, -)    */
++
++static char custom_grid_char(int row, int col, bool upper)
++{
++    static const char lower_grid[5][8] = {
++        { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' },
++        { 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p' },
++        { 'q', 'r', 's', 't', 'u', 'v', 'w', 'x' },
++        { 'y', 'z', '-', '0', '1', '2', '3', '4' },
++        { '5', '6', '7', '8', '9',  0,   0,   0  }
++    };
++    if (row < 0 || row >= 5 || col < 0 || col >= 8)
++        return '\0';
++    char ch = lower_grid[row][col];
++    if (upper && ch >= 'a' && ch <= 'z')
++        ch = (char)(ch - 'a' + 'A');
++    return ch;
++}
++
++static enum word_prompt_rc prompt_custom_passphrase(const char *title,
++                                                    const char *status_msg,
++                                                    bool allow_cancel,
++                                                    bool allow_switch_words,
++                                                    struct entropy_pool *ep,
++                                                    char out_pass[MAX_PASS_BYTES],
++                                                    size_t *out_len)
++{
++    char buf[MAX_PASS_BYTES];
++    size_t len = 0u;
++    buf[0] = '\0';
++
++    int row = 0;
++    int col = 0;
++    bool upper = false;
++    bool reveal = true;
++
++    char msg[24];
++    snprintf(msg, sizeof(msg), "%s", status_msg ? status_msg : "");
++
++    struct btnq_reader br;
++    btnq_init(&br);
++    button_set_power_hold(false);
++    bool need_redraw = true;
++
++    for (;;) {
++        backlight_on();
++        if (need_redraw) {
++            need_redraw = false;
++            lcd_clear_display();
++
++            char hdr[22];
++            snprintf(hdr, sizeof(hdr), "%s [%s]", title, upper ? "ABC" : "abc");
++            draw_header_bar(true, hdr);
++
++            /* Entered passphrase preview (tail-aligned, max 19 visible chars) */
++            char vis[22];
++            vis[0] = '>';
++            vis[1] = ' ';
++            if (len == 0u) {
++                snprintf(vis + 2, sizeof(vis) - 2u, "(empty)");
++            } else {
++                size_t start = (len > 19u) ? (len - 19u) : 0u;
++                size_t show = len - start;
++                for (size_t i = 0u; i < show; i++)
++                    vis[2u + i] = reveal ? buf[start + i] : '*';
++                vis[2u + show] = '\0';
++            }
++            lcd_putsxy(0, 14, (const unsigned char *)vis);
++
++            if (msg[0] != '\0') {
++                lcd_putsxy(0, 25, (const unsigned char *)msg);
++            } else {
++                char st[22];
++                snprintf(st, sizeof(st), "Len:%u/%u  a-z A-Z 0-9 -",
++                         (unsigned)len, (unsigned)LUKS2_CUSTOM_PASS_MAX_LEN);
++                lcd_putsxy(0, 25, (const unsigned char *)st);
++            }
++            lcd_hline(0, 127, 36);
++
++            /* 8x5 alphanumeric + hyphen grid (x = 4 + col*15, y = 40 + row*12) */
++            for (int r = 0; r < 5; r++) {
++                int cy = 40 + r * 12;
++                for (int c = 0; c < 8; c++) {
++                    int cx = 4 + c * 15;
++                    if (r == 4 && c >= 5) {
++                        const char *lbl = (c == 5) ? (upper ? "aa" : "AA")
++                                        : (c == 6) ? "<-" : "OK";
++                        lcd_putsxy(cx + 1, cy + 2, (const unsigned char *)lbl);
++                    } else {
++                        char ch_str[2] = { custom_grid_char(r, c, upper), '\0' };
++                        lcd_putsxy(cx + 4, cy + 2, (const unsigned char *)ch_str);
++                    }
++                    if (r == row && c == col) {
++                        lcd_set_drawmode(DRMODE_COMPLEMENT);
++                        lcd_fillrect(cx, cy, 14, 11);
++                        lcd_set_drawmode(DRMODE_SOLID);
++                    }
++                }
++            }
++
++            lcd_hline(0, 127, 104);
++
++            const char *hlbl = "";
++            uint32_t hpct = btnq_hold_pct(&br, &hlbl);
++            if (hpct > 0u) {
++                if (br.active == BUTTON_SELECT) {
++                    hlbl = "Submit...";
++                } else if (br.active == BUTTON_DOWN) {
++                    hlbl = (len == 0u && allow_cancel) ? "Cancel..." : "Clear...";
++                } else if (br.active == BUTTON_UP) {
++                    hlbl = (len == 0u && allow_switch_words) ? "Word mode..." : "Mask / View...";
++                }
++                lcd_putsxy(0, 112, (const unsigned char *)hlbl);
++                draw_progress_bar(130, hpct);
++            } else {
++                lcd_putsxy(0, 110, (const unsigned char *)"U/D/L/R:Move  C:Pick");
++                lcd_putsxy(0, 121, (const unsigned char *)"Hold C:Submit");
++                if (allow_cancel && len == 0u)
++                    lcd_putsxy(0, 132, (const unsigned char *)"Hold D:Cancel");
++                else
++                    lcd_putsxy(0, 132, (const unsigned char *)"Hold D:Clear  <-:Del");
++                if (allow_switch_words && len == 0u)
++                    lcd_putsxy(0, 143, (const unsigned char *)"Hold U:BIP-39 words");
++                else
++                    lcd_putsxy(0, 143, (const unsigned char *)"Hold U:Mask/View");
++            }
++            lcd_update();
++        }
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                luks2_memzero(buf, sizeof(buf));
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return WORD_PROMPT_CANCEL;
++            }
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev != UI_NONE) {
++                need_redraw = true;
++                if (ev != UI_PROGRESS)
++                    msg[0] = '\0';
++
++                if (ev == UI_TAP_U) {
++                    row = (row + 4) % 5;
++                } else if (ev == UI_TAP_D) {
++                    row = (row + 1) % 5;
++                } else if (ev == UI_TAP_L || ev == UI_HOLD_L) {
++                    col = (col + 7) % 8;
++                } else if (ev == UI_TAP_R) {
++                    col = (col + 1) % 8;
++                } else if (ev == UI_TAP_C) {
++                    if (row == 4 && col == 5) {
++                        upper = !upper;
++                    } else if (row == 4 && col == 6) {
++                        if (len > 0u)
++                            buf[--len] = '\0';
++                    } else if (row == 4 && col == 7) {
++                        goto do_custom_submit;
++                    } else {
++                        char ch = custom_grid_char(row, col, upper);
++                        if (luks2_is_valid_custom_pass_char(ch)) {
++                            if (len < LUKS2_CUSTOM_PASS_MAX_LEN) {
++                                buf[len++] = ch;
++                                buf[len] = '\0';
++                            } else {
++                                snprintf(msg, sizeof(msg), "Max length (%u)",
++                                         (unsigned)LUKS2_CUSTOM_PASS_MAX_LEN);
++                            }
++                        }
++                    }
++                } else if (ev == UI_HOLD_D) {
++                    if (len > 0u) {
++                        luks2_memzero(buf, sizeof(buf));
++                        len = 0u;
++                    } else if (allow_cancel) {
++                        luks2_memzero(buf, sizeof(buf));
++                        button_set_power_hold(true);
++                        return WORD_PROMPT_CANCEL;
++                    }
++                } else if (ev == UI_HOLD_U) {
++                    if (allow_switch_words && len == 0u) {
++                        luks2_memzero(buf, sizeof(buf));
++                        button_set_power_hold(true);
++                        return WORD_PROMPT_SWITCH_MODE;
++                    }
++                    reveal = !reveal;
++                } else if (ev == UI_HOLD_C) {
++do_custom_submit:
++                    if (!luks2_validate_custom_passphrase(buf, len)) {
++                        snprintf(msg, sizeof(msg), "Enter >= 1 char!");
++                    } else {
++                        memcpy(out_pass, buf, len);
++                        out_pass[len] = '\0';
++                        *out_len = len;
++                        luks2_memzero(buf, sizeof(buf));
++                        button_set_power_hold(true);
++                        return WORD_PROMPT_SUBMIT;
++                    }
++                }
++            }
++            raw = button_get(false);
++        }
++    }
++}
++
++static bool choose_passphrase_mode(struct entropy_pool *ep, bool *out_custom)
++{
++    int sel = 0;
++    struct btnq_reader br;
++    btnq_init(&br);
++    button_set_power_hold(false);
++    bool redraw = true;
++
++    for (;;) {
++        backlight_on();
++        if (redraw) {
++            redraw = false;
++            lcd_clear_display();
++            draw_header_bar(true, "PASSPHRASE TYPE");
++            lcd_puts(0, 3, "Choose Vault key:");
++            lcd_putsf(0, 5, "%c Random BIP-39 words", (sel == 0) ? '>' : ' ');
++            lcd_putsf(0, 7, "%c Custom (A-Z,0-9,-)", (sel == 1) ? '>' : ' ');
++            if (sel == 0) {
++                lcd_puts(0, 10, "7 random words (77b)");
++                lcd_puts(0, 11, "Tap to shuffle");
++            } else {
++                lcd_puts(0, 10, "Type your own key");
++                lcd_puts(0, 11, "a-z, A-Z, 0-9, and -");
++            }
++            lcd_hline(0, 127, 126);
++            lcd_puts(0, 17, "U/D:Choose C:OK L:No");
++            lcd_update();
++        }
++
++        long raw = button_get_w_tmo(10);
++        while (raw != BUTTON_NONE) {
++            if (raw == SYS_USB_CONNECTED || raw == SYS_POWEROFF) {
++                button_set_power_hold(true);
++                default_event_handler(raw);
++                return false;
++            }
++            enum ui_key_ev ev = btnq_feed(&br, raw, ep);
++            if (ev == UI_TAP_U && sel > 0)      { sel--; redraw = true; }
++            else if (ev == UI_TAP_D && sel < 1) { sel++; redraw = true; }
++            else if (ev == UI_TAP_L) {
++                button_set_power_hold(true);
++                return false;
++            } else if (ev == UI_TAP_C || ev == UI_HOLD_C) {
++                *out_custom = (sel == 1);
++                button_set_power_hold(true);
++                return true;
 +            }
 +            raw = button_get(false);
 +        }
@@ -1415,7 +1688,7 @@ index 00000000..45dd83ba
 +                lcd_putsf(0, 5, "PARTITION %u!", (unsigned)(part_index + 1u));
 +            }
 +            lcd_puts(0, 7, "LUKS2 Argon2id 128K");
-+            lcd_puts(0, 8, "7-word pass (77 bits)");
++            lcd_puts(0, 8, "Words or custom key");
 +            if (pct > 0u)
 +                draw_progress_bar(92, pct);
 +            lcd_hline(0, 127, 118);
@@ -1937,6 +2210,14 @@ index 00000000..45dd83ba
 +        return false;
 +    }
 +
++    bool use_custom = false;
++    if (!choose_passphrase_mode(&ep, &use_custom)) {
++        vault_display_keep_awake(false);
++        vault_ui_leave();
++        vault_release_arena();
++        return false;
++    }
++
 +    uint16_t gen_ids[LUKS2_MAX_WORD_COUNT];
 +    size_t wcnt = LUKS2_DEFAULT_WORD_COUNT;
 +    char pass_target[MAX_PASS_BYTES];
@@ -1944,25 +2225,47 @@ index 00000000..45dd83ba
 +    size_t pass_len = 0u, check_len = 0u;
 +
 +    for (;;) {
-+        if (!generate_shuffle_passphrase(&ep, gen_ids, &wcnt)) {
-+            luks2_memzero(gen_ids, sizeof(gen_ids));
-+            luks2_memzero(pass_target, sizeof(pass_target));
-+            luks2_memzero(pass_check, sizeof(pass_check));
-+            vault_display_keep_awake(false);
-+            vault_ui_leave();
-+            vault_release_arena();
-+            return false;
++        luks2_memzero(pass_target, sizeof(pass_target));
++        if (use_custom) {
++            enum word_prompt_rc crc = prompt_custom_passphrase("CUSTOM KEY",
++                                                               "a-z A-Z 0-9 -",
++                                                               true, false, &ep,
++                                                               pass_target,
++                                                               &pass_len);
++            if (crc != WORD_PROMPT_SUBMIT) {
++                luks2_memzero(gen_ids, sizeof(gen_ids));
++                luks2_memzero(pass_target, sizeof(pass_target));
++                luks2_memzero(pass_check, sizeof(pass_check));
++                vault_display_keep_awake(false);
++                vault_ui_leave();
++                vault_release_arena();
++                return false;
++            }
++        } else {
++            if (!generate_shuffle_passphrase(&ep, gen_ids, &wcnt)) {
++                luks2_memzero(gen_ids, sizeof(gen_ids));
++                luks2_memzero(pass_target, sizeof(pass_target));
++                luks2_memzero(pass_check, sizeof(pass_check));
++                vault_display_keep_awake(false);
++                vault_ui_leave();
++                vault_release_arena();
++                return false;
++            }
++            int flen = luks2_words_format_hyphen(gen_ids, wcnt,
++                                                 pass_target, sizeof(pass_target));
++            if (flen <= 0)
++                continue;
++            pass_len = (size_t)flen;
 +        }
-+        int flen = luks2_words_format_hyphen(gen_ids, wcnt,
-+                                             pass_target, sizeof(pass_target));
-+        if (flen <= 0)
-+            continue;
-+        pass_len = (size_t)flen;
 +
 +        for (;;) {
 +            luks2_memzero(pass_check, sizeof(pass_check));
-+            enum word_prompt_rc vrc = prompt_word_passphrase("VERIFY", "Type your words", true,
-+                                                             wcnt, &ep, pass_check, &check_len);
++            enum word_prompt_rc vrc = use_custom
++                ? prompt_custom_passphrase("VERIFY KEY", "Re-enter key", true,
++                                           false, &ep, pass_check, &check_len)
++                : prompt_word_passphrase("VERIFY", "Type your words", true,
++                                         false, wcnt, &ep, pass_check,
++                                         &check_len);
 +            if (vrc == WORD_PROMPT_CANCEL)
 +                goto reroll;
 +            if (check_len == pass_len &&
@@ -1970,12 +2273,20 @@ index 00000000..45dd83ba
 +                goto confirmed;
 +
 +            lcd_clear_display();
-+            draw_header_bar(false, "MISMATCH - WORDS:");
-+            for (size_t i = 0; i < wcnt; i++)
-+                lcd_putsf(0, 3 + (int)i, "%u. %s",
-+                          (unsigned)(i + 1u), luks2_word_get(gen_ids[i]));
-+            lcd_hline(0, 127, 126);
-+            lcd_puts(0, 17, "C: Retry  L: Re-roll");
++            if (use_custom) {
++                draw_header_bar(false, "KEY MISMATCH");
++                lcd_puts(0, 5, "Passphrases did not");
++                lcd_puts(0, 6, "match.");
++                lcd_hline(0, 127, 126);
++                lcd_puts(0, 17, "C: Retry L: Re-enter");
++            } else {
++                draw_header_bar(false, "MISMATCH - WORDS:");
++                for (size_t i = 0; i < wcnt; i++)
++                    lcd_putsf(0, 3 + (int)i, "%u. %s",
++                              (unsigned)(i + 1u), luks2_word_get(gen_ids[i]));
++                lcd_hline(0, 127, 126);
++                lcd_puts(0, 17, "C: Retry  L: Re-roll");
++            }
 +            lcd_update();
 +
 +            struct btnq_reader br;
@@ -2117,7 +2428,8 @@ index 00000000..45dd83ba
 +
 +static __attribute__((noinline)) bool vault_do_unlock(uint8_t part_index,
 +                                                      uint64_t part_lba,
-+                                                      uint64_t part_sectors)
++                                                      uint64_t part_sectors,
++                                                      bool start_custom)
 +{
 +    if (!vault_acquire_arena())
 +        return false;
@@ -2149,12 +2461,20 @@ index 00000000..45dd83ba
 +    size_t pass_len = 0u;
 +    char status_msg[32] = "";
 +    bool unlocked = false;
++    bool use_custom = start_custom;
 +
 +    for (;;) {
 +        luks2_memzero(pass, sizeof(pass));
-+        enum word_prompt_rc pr = prompt_word_passphrase("VAULT", status_msg,
-+                                                        true, 0u, NULL,
-+                                                        pass, &pass_len);
++        enum word_prompt_rc pr = use_custom
++            ? prompt_custom_passphrase("VAULT", status_msg, true, true, NULL,
++                                       pass, &pass_len)
++            : prompt_word_passphrase("VAULT", status_msg, true, true, 0u, NULL,
++                                     pass, &pass_len);
++        if (pr == WORD_PROMPT_SWITCH_MODE) {
++            use_custom = !use_custom;
++            status_msg[0] = '\0';
++            continue;
++        }
 +        if (pr == WORD_PROMPT_CANCEL)
 +            break;
 +
@@ -2355,7 +2675,8 @@ index 00000000..45dd83ba
 +
 +        if (scan.has_luks) {
 +            static const char *const locked_items[] = {
-+                "Unlock Vault",
++                "Unlock Vault (Words)",
++                "Unlock (Custom Key)",
 +                "Vault Info",
 +                "Reformat Vault"
 +            };
@@ -2369,16 +2690,17 @@ index 00000000..45dd83ba
 +                pop_current_activity();
 +                return GO_TO_ROOT;
 +            }
-+            if (list.selection == 0) {
++            if (list.selection == 0 || list.selection == 1) {
 +                if (vault_do_unlock(scan.luks_part_index,
 +                                    scan.luks_start_lba,
-+                                    scan.luks_sectors)) {
++                                    scan.luks_sectors,
++                                    list.selection == 1)) {
 +                    pop_current_activity_without_refresh();
 +                    return vault_do_browse();
 +                }
-+            } else if (list.selection == 1) {
-+                vault_show_info(&scan);
 +            } else if (list.selection == 2) {
++                vault_show_info(&scan);
++            } else if (list.selection == 3) {
 +                if (vault_do_format_partition(scan.luks_part_index,
 +                                              scan.luks_start_lba,
 +                                              scan.luks_sectors, true, false)) {
@@ -4187,10 +4509,10 @@ index 00000000..a4e21a13
 +#endif /* YP3_LUKS2_CRYPTO_H */
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.c b/firmware/target/arm/sl6801/yp3/luks2_format.c
 new file mode 100644
-index 00000000..d81f9c8b
+index 00000000..fdb3feb1
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.c
-@@ -0,0 +1,2147 @@
+@@ -0,0 +1,2166 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -6338,12 +6660,31 @@ index 00000000..d81f9c8b
 +    *out_sectors = base + extra;
 +    return true;
 +}
++
++bool luks2_is_valid_custom_pass_char(char c)
++{
++    return (c >= 'a' && c <= 'z') ||
++           (c >= 'A' && c <= 'Z') ||
++           (c >= '0' && c <= '9') ||
++           c == '-';
++}
++
++bool luks2_validate_custom_passphrase(const char *str, size_t len)
++{
++    if (!str || len == 0u || len > LUKS2_CUSTOM_PASS_MAX_LEN)
++        return false;
++    for (size_t i = 0u; i < len; i++) {
++        if (!luks2_is_valid_custom_pass_char(str[i]))
++            return false;
++    }
++    return true;
++}
 diff --git a/firmware/target/arm/sl6801/yp3/luks2_format.h b/firmware/target/arm/sl6801/yp3/luks2_format.h
 new file mode 100644
-index 00000000..823085ae
+index 00000000..c0d9d633
 --- /dev/null
 +++ b/firmware/target/arm/sl6801/yp3/luks2_format.h
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,299 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Portable LUKS2 header parser/formatter, empty-FAT32 detector/formatter,
@@ -6590,6 +6931,11 @@ index 00000000..823085ae
 +                           uint32_t *out_whole, uint32_t *out_frac_hundredths);
 +bool luks2_parse_size_str(const char *str, enum luks2_size_unit unit,
 +                          uint64_t *out_sectors);
++
++/* Custom Vault passphrase validation: ASCII alphanumeric [A-Za-z0-9] and '-' */
++#define LUKS2_CUSTOM_PASS_MAX_LEN 95u
++bool luks2_is_valid_custom_pass_char(char c);
++bool luks2_validate_custom_passphrase(const char *str, size_t len);
 +
 +/* ------------------------------------------------------------------ */
 +/* Peak-mask chord input state machine (zero stagger sensitivity)      */

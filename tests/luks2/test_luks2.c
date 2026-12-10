@@ -921,6 +921,80 @@ static void test_mbr_provisioning_and_sizing(void)
     printf("OK: on-device MBR provisioning & KiB/MiB/GiB floating-point sizing\n");
 }
 
+static void test_custom_passphrase_validation(void)
+{
+    /* Valid alphanumeric + hyphen passphrases */
+    assert(luks2_is_valid_custom_pass_char('a'));
+    assert(luks2_is_valid_custom_pass_char('z'));
+    assert(luks2_is_valid_custom_pass_char('A'));
+    assert(luks2_is_valid_custom_pass_char('Z'));
+    assert(luks2_is_valid_custom_pass_char('0'));
+    assert(luks2_is_valid_custom_pass_char('9'));
+    assert(luks2_is_valid_custom_pass_char('-'));
+
+    /* Reject characters outside [A-Za-z0-9-] */
+    assert(!luks2_is_valid_custom_pass_char(' '));
+    assert(!luks2_is_valid_custom_pass_char('_'));
+    assert(!luks2_is_valid_custom_pass_char('/'));
+    assert(!luks2_is_valid_custom_pass_char('?'));
+    assert(!luks2_is_valid_custom_pass_char('\n'));
+    assert(!luks2_is_valid_custom_pass_char('\0'));
+
+    const char *good = "My-Vault-Key-2026";
+    assert(luks2_validate_custom_passphrase(good, strlen(good)));
+    assert(luks2_validate_custom_passphrase("a", 1u));
+    assert(!luks2_validate_custom_passphrase(NULL, 1u));
+    assert(!luks2_validate_custom_passphrase("", 0u));
+    assert(!luks2_validate_custom_passphrase("bad pass", 8u));
+    assert(!luks2_validate_custom_passphrase("bad_pass", 8u));
+
+    char max_pass[LUKS2_CUSTOM_PASS_MAX_LEN + 2u];
+    memset(max_pass, 'A', sizeof(max_pass));
+    max_pass[LUKS2_CUSTOM_PASS_MAX_LEN] = '\0';
+    assert(luks2_validate_custom_passphrase(max_pass, LUKS2_CUSTOM_PASS_MAX_LEN));
+    max_pass[LUKS2_CUSTOM_PASS_MAX_LEN] = 'B';
+    max_pass[LUKS2_CUSTOM_PASS_MAX_LEN + 1u] = '\0';
+    assert(!luks2_validate_custom_passphrase(max_pass, LUKS2_CUSTOM_PASS_MAX_LEN + 1u));
+
+    /* End-to-end LUKS2 format + unlock with a custom alphanumeric+hyphen passphrase */
+    const uint64_t total_sec = LUKS2_MIN_VAULT_SECTORS + 2048ULL;
+    FILE *fp = tmpfile();
+    assert(fp != NULL);
+    assert(fseek(fp, (long)(total_sec * 512ULL - 1ULL), SEEK_SET) == 0);
+    assert(fputc(0, fp) == 0);
+    fflush(fp);
+
+    struct file_blk fb = { fp, total_sec };
+    uint8_t seed[64];
+    for (int i = 0; i < 64; i++) seed[i] = (uint8_t)(0x19u + i * 11u);
+    uint64_t *ra = calloc(16u, 1024u);
+    uint64_t *rb = calloc(127u, 1024u);
+    assert(ra && rb);
+    struct luks2_argon2_mem amem = { ra, 16u, rb, 127u };
+    uint8_t scratch[LUKS2_HDR_SIZE];
+
+    struct luks2_unlock_result fmt_res, unl_res;
+    assert(luks2_format(file_io, &fb, total_sec,
+                        (const uint8_t *)good, strlen(good),
+                        seed, LUKS2_DEFAULT_MEM_KIB, 4u, NULL, &amem,
+                        scratch, NULL, NULL, &fmt_res) == LUKS2_OK);
+
+    struct luks2_header_info info;
+    assert(luks2_probe_header(file_io, &fb, scratch, &info) == LUKS2_OK);
+    assert(luks2_unlock(file_io, &fb, &info,
+                        (const uint8_t *)"my-vault-key-2026", 17u,
+                        &amem, NULL, NULL, &unl_res) == LUKS2_ERR_BAD_PASS);
+    assert(luks2_unlock(file_io, &fb, &info,
+                        (const uint8_t *)good, strlen(good),
+                        &amem, NULL, NULL, &unl_res) == LUKS2_OK);
+    assert(memcmp(fmt_res.master_key, unl_res.master_key, LUKS2_XTS_KEY_SIZE) == 0);
+
+    free(ra);
+    free(rb);
+    fclose(fp);
+    printf("OK: custom alphanumeric+hyphen passphrase validation & LUKS2 round-trip\n");
+}
+
 int main(int argc, char **argv)
 {
     test_crypto_vectors();
@@ -929,6 +1003,7 @@ int main(int argc, char **argv)
     test_bip39_fuzzy_trie_and_shuffle();
     test_vault_partition_scanner();
     test_mbr_provisioning_and_sizing();
+    test_custom_passphrase_validation();
 
     if (argc >= 3 && strcmp(argv[1], "--unlock") == 0) {
         test_unlock_cryptsetup_image(argv[2], argc >= 4 ? argv[3] : "testpass");
